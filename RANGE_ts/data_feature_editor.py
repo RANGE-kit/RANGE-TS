@@ -41,13 +41,24 @@ class Structure_feature:
         """
         print('Start loading trajectories')
         trajectories, file_names = [], []
-        for f in file_list:
-            frames = read(str(f), index=":")
-            if len(frames) != 3:
-                raise ValueError(f"{f} does not contain 3 frames")
-            else:
-                trajectories.append(frames)
-                file_names.append(f)
+        
+        if isinstance(file_list[0], list):  # if input is a list of data_list
+            for f_list in file_list:
+                for f in f_list:
+                    frames = read(str(f), index=":")
+                    if len(frames) != 3:
+                        raise ValueError(f"{f} does not contain 3 frames")
+                    else:
+                        trajectories.append(frames)
+                        file_names.append(f)
+        else:
+            for f in file_list:
+                frames = read(str(f), index=":")
+                if len(frames) != 3:
+                    raise ValueError(f"{f} does not contain 3 frames")
+                else:
+                    trajectories.append(frames)
+                    file_names.append(f)
         print('Finish loading trajectories')
         self.trajectories =  trajectories   # All trajectories from file
         self.file_names = file_names        # The name of trajectories from file ( full path )
@@ -116,6 +127,8 @@ class Structure_feature:
         R = Rwanted.T                              # wanted -> lab  (inverse)
         t = - (common_center @ R.T)           # This will move center to origin (R*r+t)
         
+        if len(active) > self.max_feature_dim :
+            active = active[-self.max_feature_dim:]
         return active, common_center, R, t
       
     # ---------- build transformation parameters ----------
@@ -253,16 +266,21 @@ class Structure_feature:
     def atoms_to_graph(self, reac, prod, ts=None, cutoff=5):
         pos1, Z, mask = self.pad_or_truncate(reac)
         pos2, _, _    = self.pad_or_truncate(prod)
-        if ts is not None:
-            tgt, _, _    = self.pad_or_truncate(ts)
         # ---- node features ----
         cent = (pos1 + pos2) / 2
-        dist = np.linalg.norm(pos1 - cent, axis=1)
-        x = np.concatenate([Z[:, None], pos1, pos2, dist[:, None]], axis=1)  # (Nmax, 8)
+        #dist = np.linalg.norm(pos1 - cent, axis=1)
+        #x = np.concatenate([Z[:, None], pos1, pos2, dist[:, None]], axis=1)  # (feature_size, 8)
+        x = np.concatenate([Z[:, None], pos2 - pos1, cent], axis=1)  # (feature_size, XX)
         # ---- graph edges: fully connected ≤ cutoff ----
         pos = torch.tensor(pos1, dtype=torch.float)
         pdist = torch.cdist(pos[None], pos[None], p=2).squeeze(0)
         edge_mask = pdist <= cutoff
+
+        pos = torch.tensor(pos2, dtype=torch.float)
+        pdist = torch.cdist(pos[None], pos[None], p=2).squeeze(0)
+        edge_mask2 = pdist <= cutoff
+        edge_mask = torch.logical_or(edge_mask,edge_mask2)
+
         edge_index = dense_to_sparse(edge_mask)[0]          # 2 × E
         edge_attr = pdist[edge_mask].unsqueeze(-1)          # (E, 1)
         
@@ -272,13 +290,36 @@ class Structure_feature:
         # pad batch to Nmax so to_dense_batch works
         batch = F.pad(batch, (0, len(mask) - n_real), value=0)
 
+        if ts is not None:
+            tgt, _, _    = self.pad_or_truncate(ts)
+            tgt = tgt - cent  # delta-learning
+
         data = Data(x=torch.tensor(x, dtype=torch.float),
                     edge_index=edge_index,
                     edge_attr=edge_attr,
                     y=torch.tensor(tgt, dtype=torch.float) if ts is not None else None,
                     mask=torch.tensor(mask, dtype=torch.bool),
                     batch=batch)
-        return data
+        return  data
+        
+    # 1.2 atom to image
+    def atoms_to_image(self, reac, prod, ts=None, cutoff=5):
+        pos1, Z, mask = self.pad_or_truncate(reac)
+        pos2, _, _    = self.pad_or_truncate(prod)
+        cent = (pos1 + pos2) / 2
+        n_real = int(mask.sum())                              # number of real atoms 
+        # The distance vectors
+        pos = torch.tensor(pos1, dtype=torch.float)
+        pdist = torch.cdist(pos[None], pos[None], p=2).squeeze(0)
+        dist_mask = pdist <= cutoff
+        
+        weight  = np.exp(-dist_2d**2 / (2 * sigma**2))  # Gaussian weight
+
+        
+        if ts is not None:
+            tgt, _, _    = self.pad_or_truncate(ts)
+            tgt = tgt - cent  # delta-learning
+    
     
     # 2.1 Generate dataset
     def generate_dataset_representation(self, method=1):

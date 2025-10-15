@@ -10,12 +10,15 @@ import os
 from ase import Atoms
 from ase.io import write
 
+
+dataset_path = '/global/cfs/cdirs/m3269/difan/transition_state/dataset_TS/Colin_Grambox/'
 # 1
-#dataset_path='C:/Users/d2j/OneDrive - Oak Ridge National Laboratory/Research_folder/Project_002_Glob_optimizer/Transition_search/Download_dataset/Colin_Grambow/wb97xd3/wb97xd3/'
+#dataset_path = dataset_path + 'wb97xd3/'
 #converted_path='./Converted_dataset/Colin_wb97xd3/'
 # or 2
-dataset_path='C:/Users/d2j/OneDrive - Oak Ridge National Laboratory/Research_folder/Project_002_Glob_optimizer/Transition_search/Download_dataset/Colin_Grambow/b97d3/b97d3/'
+dataset_path = dataset_path + 'b97d3/'
 converted_path='./Converted_dataset/Colin_b97d3/'
+
 
 os.makedirs(converted_path, exist_ok=True)
 
@@ -47,6 +50,9 @@ def read_qchem_log(input_log_path):
 for rxn in rxn_path[:]:
     output_path = os.path.join(converted_path, f'traj_{rxn}.xyz')
     output_data = []
+
+    if os.path.exists(output_path):
+        continue 
     
     input_tail = rxn.replace('rxn','')+'.log'
     for log in log_header:

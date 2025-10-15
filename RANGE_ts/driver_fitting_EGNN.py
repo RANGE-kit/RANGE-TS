@@ -7,6 +7,8 @@ Created on Mon Sep 22 09:57:00 2025
 from data_feature_editor import Structure_feature
 from model_EGNN import EGNN, train_epoch, validate, split_data
 
+from utility import determine_model_name
+
 import matplotlib.pyplot as plt
 import numpy as np
 import pickle
@@ -28,7 +30,7 @@ os.environ['KMP_DUPLICATE_LIB_OK'] = 'True'
 
 # ---------------- Data setting part ---------------
 #structure_path='C:/Users/d2j/OneDrive - Oak Ridge National Laboratory/Research_folder/Project_002_Glob_optimizer/Transition_search/Converted_dataset/'
-structure_path = './Converted_dataset/'
+structure_path = '../Converted_dataset/'
 
 data_path1 = 'transition1x_TS/'
 data_path3 = 'oc20neb_TS_IndexCheckedForTS/'
@@ -40,15 +42,14 @@ input_xyz1 = sorted([ os.path.join(input_structure_path1,f) for f in os.listdir(
 input_xyz3 = sorted([ os.path.join(input_structure_path3,f) for f in os.listdir(input_structure_path3) if '.xyz' in f ])
 
 # Final input: pick one
-#input_xyz , name_tag = input_xyz1 , 'trans1x'
-input_xyz , name_tag = input_xyz3 , 'oc20neb'
-#input_xyz , name_tag = input_xyz1 + input_xyz3 , 'ocb-t1x'
-
-input_xyz = input_xyz[:]
+input_xyz , name_tag = input_xyz1 , 'trans1x'
+#input_xyz , name_tag = input_xyz3 , 'oc20neb'
+#input_xyz , name_tag = [input_xyz1, input_xyz3] , 'ocb-t1x'
+#input_xyz = input_xyz[:]
 
 # ---------------- Feature part ---------------
 output_data_path = 'Saved_feature-'+name_tag+'.pkl'
-feature_size = 64
+feature_size = 100
 
 # Initialize feature from scratch and save/update feature instance
 if not os.path.exists(output_data_path):
@@ -77,14 +78,18 @@ else:
 |_____________________________________________|
 """
 # ---------------- ML part, global parameter---------------
-hp = {"node_in": 8, "hidden": 64, "edge_in": 1, "n_layer": 3, "max_feature_dim": feature_size}
+hp = {"node_in": 7, "hidden": 64, "edge_in": 1, "n_layer": 3, "max_feature_dim": feature_size}
+lr_start = 1e-4
 batch_size = 128
 max_epochs = 100
+
+model_pt_header = f"best_egnn-{name_tag}"
+current_model_pt, model_pt = determine_model_name(model_pt_header)
 
 # ======= A single fit =======
 # Split data
 input_data = struct_feat.trajectory_features
-data_splits = split_data(input_data, test_size=0.2, val_size=0.2, seed=123)
+data_splits = split_data(input_data, test_size=0.2, val_size=0.2, seed=123, input_format=input_xyz)
 
 train_loader = DataLoader(data_splits['train_data'], batch_size=batch_size, shuffle=True, drop_last=True)
 val_loader   = DataLoader(data_splits['val_data'],   batch_size=batch_size, shuffle=True)
@@ -92,24 +97,24 @@ test_loader  = DataLoader(data_splits['test_data'],  batch_size=batch_size, shuf
 
 # Build the model from scratch or previous checkpoint
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-if False:
-    print("Initialize model")
+if current_model_pt is None:
+    print("Initialize ML model...")
     best = 1e3
     start_epoch = 1
-    model = EGNN(node_in=8, hidden=64, edge_in=1, n_layer=3, max_feature_dim=feature_size).to(device)
-    opt   = torch.optim.AdamW(model.parameters(), lr=3e-3, weight_decay=1e-4)
+    #model = EGNN(node_in=8, hidden=64, edge_in=1, n_layer=3, max_feature_dim=feature_size).to(device)
+    model = EGNN(**hp).to(device)
+    opt   = torch.optim.AdamW(model.parameters(), lr=lr_start, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, patience=20, factor=0.5)
 else: #  Restart training 
-    print("Reload model:")
-    checkpoint = "best_egnn-oc20neb.pt"
-    ckpt = torch.load(checkpoint, map_location=device)
+    print(f"Reload ML model from {current_model_pt}...")
+    ckpt = torch.load(current_model_pt, map_location=device)
     model = EGNN(**ckpt["hp"]).to(device)
     model.load_state_dict(ckpt["model_state"])
     #model = EGNN(node_in=8, hidden=64, edge_in=1, n_layer=3, max_feature_dim=feature_size).to(device)
     #model.load_state_dict(torch.load(checkpoint, map_location=device))
     model.eval()
 
-    opt   = torch.optim.AdamW(model.parameters(), lr=3e-3, weight_decay=1e-4)
+    opt   = torch.optim.AdamW(model.parameters(), lr=lr_start, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, patience=20, factor=0.5)
     opt.load_state_dict(ckpt["optimizer_state"])
     sched.load_state_dict(ckpt["scheduler_state"])
@@ -117,11 +122,19 @@ else: #  Restart training
     start_epoch = ckpt["epoch"] + 1
     best = ckpt["best_loss"]
 
+# Know the model
+print('Model information: ')
+total_num_para = 0
+for name, param in model.named_parameters():
+    if param.requires_grad:
+        print(f"{name:40s} {param.numel():,}")
+        total_num_para += param.numel()
+print(f"Total num of parameters: {total_num_para}")
+
 # Train the model
-print( f'Start training using {device} ...' )
+print( f'Start training using {device} ... Model will be saved to {model_pt}' )
 performance_track = []
 patience = 0 # early stop counter
-model_pt = f"best_egnn-{name_tag}.pt"
 for epoch in range(start_epoch, max_epochs + 1):
     tr_loss = train_epoch(model, train_loader, opt, device)          
     vl_loss = validate(model, val_loader, device)                    
@@ -161,7 +174,15 @@ axs[1].plot( data[0], data[1], color='r')
 axs[1].plot( data[0], data[2], color='g')
 axs[1].plot( [data[0][0],data[0][-1]], [test_mae,test_mae], color='b')
 axs[1].set_ylim( test_mae*0.8, test_mae*1.2 )
-plt.show()
+#plt.show()
+plt.savefig("learning_curve.png", dpi=200)
+
+with open('lc-'+model_pt[:-3]+'.log', 'w') as f1:
+    f1.write("epoch, train MAE (Å), val MAE (Å) \n")
+    for t in performance_track:
+        f1.write( f"{t[0]:03d}   {t[1]:.5f}   {t[2]:.5f} \n" )
+
+exit()
 
 """
 

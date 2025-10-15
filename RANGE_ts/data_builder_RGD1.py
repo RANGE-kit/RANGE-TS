@@ -13,8 +13,9 @@ from ase.io import write
 
 
 # Paper: https://www.nature.com/articles/s41597-023-02043-z#Sec9
-dataset_path='C:/Users/d2j/OneDrive - Oak Ridge National Laboratory/Research_folder/Project_002_Glob_optimizer/Transition_search/Download_dataset/RGD1/'
-converted_path='./Converted_dataset/RGD1_OptEnd/'
+dataset_path='/global/cfs/cdirs/m3269/difan/transition_state/dataset_TS/RGD1/'
+converted_path='./Converted_dataset/RGD1/'
+#converted_path='./Converted_dataset/RGD1_OptEnd/'
 os.makedirs(converted_path, exist_ok=True)
 
 rxns= h5py.File( os.path.join(dataset_path, 'RGD1_CHNO.h5'), 'r')
@@ -49,7 +50,11 @@ for Rind,Rxn in rxns.items():
     ts   = Atoms(elements, positions=TS_G)
     
     output_traj = os.path.join(converted_path, f'{Rind}.xyz')
-    #write(output_traj, [reac,ts,prod])
+    if os.path.exists(output_traj):
+        continue
+    else:
+        write(output_traj, [reac,ts,prod])
+        continue
     
     fail = False
     reac2, prod2 = Atoms(), Atoms()
@@ -82,7 +87,7 @@ for Rind,Rxn in rxns.items():
             pass
         elif np.all( reac2.symbols == ts.symbols ):
             print( Rind, Rmols, Pmols )
-            write( output_traj, [reac, ts, prod] )
+            #write( output_traj, [reac, ts, prod] )
     """
     if nnn>5:
         break

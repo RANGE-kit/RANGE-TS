@@ -4,6 +4,7 @@ Created on Mon Sep 22 11:21:53 2025
 
 @author: d2j
 """
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -93,7 +94,22 @@ def validate(model, loader, device):
 # ---------- split ----------
 from sklearn.model_selection import train_test_split
 
-def split_data(data_list, test_size=0.2, val_size=0.2, seed=42):
-    train_val, test = train_test_split(data_list, test_size=test_size, random_state=seed)
-    train, val = train_test_split(train_val, test_size=val_size/(1-test_size), random_state=seed)
+def split_data(data_list, test_size=0.2, val_size=0.2, seed=42, input_format=[None]):
+    if isinstance(input_format[0], list):  # if input is a list of data_list
+        train, val, test = [],[],[]
+        sub_size = [0]+[ len(d) for d in input_format ] # the length of each sub-set
+        sub_size = np.cumsum( sub_size )
+        for n in range(len(sub_size)-1):
+            idx_head = sub_size[n]
+            idx_tail = sub_size[n+1]
+            d_list = data_list[idx_head:idx_tail]
+            train_val_part, test_part = train_test_split(d_list, test_size=test_size, random_state=seed)
+            train_part, val_part = train_test_split(train_val_part, test_size=val_size/(1-test_size), random_state=seed)
+            train += train_part
+            val += val_part 
+            test += test_part 
+    else:  # if input is a list of data already
+        train_val, test = train_test_split(data_list, test_size=test_size, random_state=seed)
+        train, val = train_test_split(train_val, test_size=val_size/(1-test_size), random_state=seed)
     return dict(train_data=train, val_data=val, test_data=test)
+

@@ -139,13 +139,13 @@ def get_TS_from_frames(input_path, output_path):
 
 # Step 1: Get relaxed frame 
 dataset_type = ['desorptions','dissociations','transfers'] 
-dataset_path='C:/Users/d2j/OneDrive - Oak Ridge National Laboratory/Research_folder/Project_002_Glob_optimizer/Transition_search/Download_dataset/oc20neb_dft_trajectories_04_23_24/dft_trajs_for_release/'
+dataset_path='/global/cfs/cdirs/m3269/difan/transition_state/dataset_TS/dft_trajs_for_release/'
 dataset_path = [ os.path.join(dataset_path,d) for d in dataset_type ] 
 
 #converted_path='C:/Users/d2j/OneDrive - Oak Ridge National Laboratory/Research_folder/Project_002_Glob_optimizer/Transition_search/Converted_dataset/'
 converted_path = './Converted_dataset/' 
 
-#get_relaxed_frames(dataset_path, converted_path+'oc20neb/') 
+get_relaxed_frames(dataset_path, converted_path+'oc20neb/') 
 
 # Step 2: Get the TS state
 #get_TS_from_frames( converted_path+'oc20neb/', converted_path+'oc20neb_TS' )

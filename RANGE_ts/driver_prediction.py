@@ -73,5 +73,5 @@ for n, f in enumerate(input_xyz):
     ts_ref = read(str(f), index="1")
     ts_ref.wrap()
     
-    print( ts.positions - ts_ref.positions)
+    print( f'Average error along 3 axes: {n} ==> ', np.mean(ts.positions - ts_ref.positions, axis=0) )
     write( f'test-{n}.xyz', [ts,ts_ref] )
