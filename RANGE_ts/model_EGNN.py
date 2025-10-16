@@ -14,14 +14,22 @@ from torch_geometric.utils import to_dense_batch   # only for final reshape
 
 # ---------- layer ----------
 class EGNNLayer(MessagePassing):
-    def __init__(self, node_dim, edge_dim, hidden):
+    def __init__(self, node_dim, edge_dim, hidden, dropout=0.1):
         super().__init__(aggr='mean')
         self.msg_mlp = nn.Sequential(
-            nn.Linear(edge_dim + node_dim, hidden), nn.SiLU(),
-            nn.Linear(hidden, hidden), nn.SiLU())
+            nn.Linear(edge_dim + node_dim, hidden), 
+            nn.SiLU(),
+            nn.Dropout(dropout),             # regularize message computation
+            nn.Linear(hidden, hidden), 
+            nn.SiLU(),
+            nn.Dropout(dropout),  # only on scalar node features
+            )
         self.node_mlp = nn.Sequential(
-            nn.Linear(hidden + node_dim, hidden), nn.SiLU(),
-            nn.Linear(hidden, node_dim))
+            nn.Linear(hidden + node_dim, hidden), 
+            nn.SiLU(),
+            nn.Dropout(dropout),       # regularize node update
+            nn.Linear(hidden, node_dim)
+            )
 
     def forward(self, x, edge_index, edge_attr):
         return self.propagate(edge_index, x=x, edge_attr=edge_attr)
@@ -54,42 +62,48 @@ class EGNN(nn.Module):
         for layer in self.layers:
             h = h + layer(h, edge_index, edge_attr)   # residual
         coord = self.out(h)                            # (N, 3)  (sparse)
-
         # ---- reshape to dense (B, Nmax, 3) for masked loss ----
-        coord, mask = to_dense_batch(coord, data.batch, max_num_nodes=self.nmax)
+        #coord, mask = to_dense_batch(coord, data.batch, max_num_nodes=self.nmax)
+        coord, mask = to_dense_batch(coord, data.batch, max_num_nodes=data.mask.sum())
         return coord, mask
     
 
 # ---------- masked loss ----------
-def masked_mae(pred, tgt, mask, batch):
+def masked_loss(pred, tgt, mask, batch):
     tgt_dense, _ = to_dense_batch(tgt, batch, max_num_nodes=mask.size(1))
     loss = F.l1_loss(pred, tgt_dense, reduction='none')
-    return (loss * mask.unsqueeze(-1)).sum() / mask.sum()
+    mae_masked = (loss * mask.unsqueeze(-1)).sum() / mask.sum()
+    # Mean Squared Error
+    loss = ( (pred-tgt_dense)**2 *mask.unsqueeze(-1) ).sum() / mask.sum()
+    rmse_masked = torch.sqrt(loss)
+    return mae_masked, rmse_masked
 
 # ---------- train / val ----------
 def train_epoch(model, loader, optimizer, device):
     model.train()
-    total = 0.
+    total_mae, total_rmse = 0., 0.
     for data in loader:
         data = data.to(device)
         optimizer.zero_grad()
         pred, mask = model(data)
-        loss = masked_mae(pred, data.y, mask, data.batch)
-        loss.backward()
+        loss_mae, loss_rmse = masked_loss(pred, data.y, mask, data.batch)
+        loss_mae.backward()
         optimizer.step()
-        total += loss.item() * data.num_graphs
-    return total / len(loader.dataset)
+        total_mae += loss_mae.item() * data.num_graphs
+        total_rmse += loss_rmse.item() * data.num_graphs
+    return total_mae/len(loader.dataset) , total_rmse/len(loader.dataset)
 
 def validate(model, loader, device):
     model.eval()
-    total = 0.
+    total_mae, total_rmse = 0., 0.
     with torch.no_grad():
         for data in loader:
             data = data.to(device)
             pred, mask = model(data)
-            loss = masked_mae(pred, data.y, mask, data.batch)
-            total += loss.item() * data.num_graphs
-    return total / len(loader.dataset)
+            loss_mae, loss_rmse = masked_loss(pred, data.y, mask, data.batch)
+            total_mae += loss_mae.item() * data.num_graphs
+            total_rmse += loss_rmse.item() * data.num_graphs
+    return total_mae/len(loader.dataset) , total_rmse/len(loader.dataset)
 
 # ---------- split ----------
 from sklearn.model_selection import train_test_split

@@ -14,6 +14,8 @@ from ase.io import write
 
 # Paper: https://www.nature.com/articles/s41597-023-02043-z#Sec9
 dataset_path='/global/cfs/cdirs/m3269/difan/transition_state/dataset_TS/RGD1/'
+#dataset_path='C:/Users/d2j/OneDrive - Oak Ridge National Laboratory/Research_folder/Project_002_Glob_optimizer/Transition_search/Download_dataset/RGD1/'
+
 converted_path='./Converted_dataset/RGD1/'
 #converted_path='./Converted_dataset/RGD1_OptEnd/'
 os.makedirs(converted_path, exist_ok=True)

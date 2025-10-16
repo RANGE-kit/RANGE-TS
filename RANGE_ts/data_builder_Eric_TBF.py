@@ -13,6 +13,8 @@ from ase.io import write
 
 
 dataset_path = '/global/cfs/cdirs/m3269/difan/transition_state/dataset_TS/Eric_Yuan/outputs/'
+#dataset_path='C:/Users/d2j/OneDrive - Oak Ridge National Laboratory/Research_folder/Project_002_Glob_optimizer/Transition_search/Download_dataset/XXX'
+
 
 converted_path='./Converted_dataset/Eric_Y/'
 

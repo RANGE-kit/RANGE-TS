@@ -12,8 +12,8 @@ import os, numpy as np
 
 
 dataset_path='/global/cfs/cdirs/m3269/difan/transition_state/dataset_TS/Transition1x/data/transition1x.h5'
+#dataset_path='C:/Users/d2j/OneDrive - Oak Ridge National Laboratory/Research_folder/Project_002_Glob_optimizer/Transition_search/Download_dataset/Transition1x/data/transition1x.h5'
 
-#converted_path='C:/Users/d2j/OneDrive - Oak Ridge National Laboratory/Research_folder/Project_002_Glob_optimizer/Transition_search/Converted_dataset/transition1x_TS/'
 converted_path='./Converted_dataset/transition1x_TS/'
 os.makedirs(converted_path, exist_ok=True)
 

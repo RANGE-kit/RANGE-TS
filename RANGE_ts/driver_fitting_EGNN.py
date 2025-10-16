@@ -13,6 +13,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pickle
 import itertools
+import argparse
 
 import torch
 from torch.utils.data import Dataset #, DataLoader
@@ -21,6 +22,21 @@ from torch_geometric.loader import DataLoader
 import os
 os.environ['KMP_DUPLICATE_LIB_OK'] = 'True'
 
+
+"""
+ ______________________________________________
+|-- Parameter parser --------|
+|_____________________________________________|
+"""
+parser = argparse.ArgumentParser()
+parser.add_argument('--feature', type=int, default=64, help='max feature size')
+parser.add_argument('--hidden',  type=int, default=32, help='hidden layer size')
+parser.add_argument('--nlayer',  type=int, default=2,  help='Num of layers')
+args = parser.parse_args()
+
+feature_size = args.feature
+hidden_layer_size = args.hidden
+n_layer = args.nlayer
 
 """
  ______________________________________________
@@ -45,11 +61,11 @@ input_xyz3 = sorted([ os.path.join(input_structure_path3,f) for f in os.listdir(
 input_xyz , name_tag = input_xyz1 , 'trans1x'
 #input_xyz , name_tag = input_xyz3 , 'oc20neb'
 #input_xyz , name_tag = [input_xyz1, input_xyz3] , 'ocb-t1x'
-#input_xyz = input_xyz[:]
+#input_xyz = input_xyz[:10]
 
 # ---------------- Feature part ---------------
 output_data_path = 'Saved_feature-'+name_tag+'.pkl'
-feature_size = 100
+#feature_size = 64
 
 # Initialize feature from scratch and save/update feature instance
 if not os.path.exists(output_data_path):
@@ -78,10 +94,10 @@ else:
 |_____________________________________________|
 """
 # ---------------- ML part, global parameter---------------
-hp = {"node_in": 7, "hidden": 64, "edge_in": 1, "n_layer": 3, "max_feature_dim": feature_size}
-lr_start = 1e-4
+hp = {"node_in": 8, "hidden": hidden_layer_size, "edge_in": 1, "n_layer": n_layer, "max_feature_dim": feature_size}
+lr_start = 1e-3
 batch_size = 128
-max_epochs = 100
+max_epochs = 200
 
 model_pt_header = f"best_egnn-{name_tag}"
 current_model_pt, model_pt = determine_model_name(model_pt_header)
@@ -89,12 +105,12 @@ current_model_pt, model_pt = determine_model_name(model_pt_header)
 # ======= A single fit =======
 # Split data
 input_data = struct_feat.trajectory_features
-data_splits = split_data(input_data, test_size=0.2, val_size=0.2, seed=123, input_format=input_xyz)
+data_splits = split_data(input_data, test_size=0.2, val_size=0.2, seed=42, input_format=input_xyz)
 
 train_loader = DataLoader(data_splits['train_data'], batch_size=batch_size, shuffle=True, drop_last=True)
 val_loader   = DataLoader(data_splits['val_data'],   batch_size=batch_size, shuffle=True)
 test_loader  = DataLoader(data_splits['test_data'],  batch_size=batch_size, shuffle=True)
-
+#exit()
 # Build the model from scratch or previous checkpoint
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 if current_model_pt is None:
@@ -103,7 +119,7 @@ if current_model_pt is None:
     start_epoch = 1
     #model = EGNN(node_in=8, hidden=64, edge_in=1, n_layer=3, max_feature_dim=feature_size).to(device)
     model = EGNN(**hp).to(device)
-    opt   = torch.optim.AdamW(model.parameters(), lr=lr_start, weight_decay=1e-4)
+    opt   = torch.optim.AdamW(model.parameters(), lr=lr_start, weight_decay=1e-4) # Consider weight decay (L2 regularization)
     sched = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, patience=20, factor=0.5)
 else: #  Restart training 
     print(f"Reload ML model from {current_model_pt}...")
@@ -136,28 +152,28 @@ print( f'Start training using {device} ... Model will be saved to {model_pt}' )
 performance_track = []
 patience = 0 # early stop counter
 for epoch in range(start_epoch, max_epochs + 1):
-    tr_loss = train_epoch(model, train_loader, opt, device)          
-    vl_loss = validate(model, val_loader, device)                    
-    sched.step(vl_loss)
-    print(f"epoch {epoch:03d} | train MAE {tr_loss:.5f} Å | val MAE {vl_loss:.5f} Å")
-    performance_track.append( [epoch, tr_loss, vl_loss] )
-    if vl_loss < best:
-        best = vl_loss
+    tr_loss_mae, tr_loss_rmse = train_epoch(model, train_loader, opt, device)
+    vl_loss_mae, vl_loss_rmse = validate(model, val_loader, device)                        
+    sched.step(vl_loss_mae)
+    print(f"epoch {epoch:03d} | train MAE {tr_loss_mae:.5f} Å | val MAE {vl_loss_mae:.5f} Å | train RMSE {tr_loss_rmse:.5f} Å | val RMSE {vl_loss_rmse:.5f} Å")
+    performance_track.append( [epoch, tr_loss_mae, vl_loss_mae, tr_loss_rmse, vl_loss_rmse] )
+    if tr_loss_mae < best:
+        best = tr_loss_mae
         #torch.save(model.state_dict(), model_pt)
         torch.save( {"epoch": epoch, "optimizer_state": opt.state_dict(), "scheduler_state": sched.state_dict(),
                      "best_loss": best, "hp": hp, "model_state": model.state_dict() }, model_pt)
         patience = 0
     else:
         patience += 1
-        if patience>50:
+        if patience>30:
             print('Early stop due to no improvement')
-            break
+            break    
 print("Best val MAE (Å):", best)
 
 # ---------- test ----------
 #model.load_state_dict(torch.load(model_pt))
-test_mae = validate(model, test_loader, device)                      
-print(f"Test MAE (Å): {test_mae:.5f}")
+test_mae, test_rmse = validate(model, test_loader, device)                      
+print(f"Test MAE and RMSE (Å): {test_mae:.5f} {test_rmse:.5f}")
 
 # Plot results
 fig, axs = plt.subplots(1,3,figsize=(9,2.5),tight_layout=True)
@@ -174,13 +190,19 @@ axs[1].plot( data[0], data[1], color='r')
 axs[1].plot( data[0], data[2], color='g')
 axs[1].plot( [data[0][0],data[0][-1]], [test_mae,test_mae], color='b')
 axs[1].set_ylim( test_mae*0.8, test_mae*1.2 )
-#plt.show()
+
+axs[2].plot( data[0], data[3], color='r')
+axs[2].plot( data[0], data[4], color='g')
+axs[2].plot( [data[0][0],data[0][-1]], [test_rmse,test_rmse], color='b')
+axs[2].set_ylim( test_rmse*0.8, test_rmse*1.2 )
+
 plt.savefig("learning_curve.png", dpi=200)
+plt.show()
 
 with open('lc-'+model_pt[:-3]+'.log', 'w') as f1:
-    f1.write("epoch, train MAE (Å), val MAE (Å) \n")
+    f1.write("epoch, train MAE (Å), val MAE (Å), train RMSE (Å), val RMSE (Å) \n")
     for t in performance_track:
-        f1.write( f"{t[0]:03d}   {t[1]:.5f}   {t[2]:.5f} \n" )
+        f1.write( f"{t[0]:03d}   {t[1]:.5f}   {t[2]:.5f}   {t[3]:.5f}   {t[4]:.5f} \n" )
 
 exit()
 

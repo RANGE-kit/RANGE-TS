@@ -256,7 +256,7 @@ class Structure_feature:
             pos = np.pad(pos, ((0, pad), (0, 0)), constant_values=0.0)
             atomic_nums = np.pad(atomic_nums, (0, pad), constant_values=0)
             mask = np.arange(self.max_feature_dim) < length # Mask for real data
-        else: # Need truncate. Truncate the first items since they are least-displaced in the order
+        elif length > self.max_feature_dim: # Need truncate. Truncate the first items since they are least-displaced in the order
             pos = pos[-self.max_feature_dim:]
             atomic_nums = atomic_nums[-self.max_feature_dim:]
             mask = np.ones(self.max_feature_dim, dtype=bool)
@@ -268,21 +268,28 @@ class Structure_feature:
         pos2, _, _    = self.pad_or_truncate(prod)
         # ---- node features ----
         cent = (pos1 + pos2) / 2
-        #dist = np.linalg.norm(pos1 - cent, axis=1)
+        dist = np.linalg.norm(pos1 - cent, axis=1)
         #x = np.concatenate([Z[:, None], pos1, pos2, dist[:, None]], axis=1)  # (feature_size, 8)
-        x = np.concatenate([Z[:, None], pos2 - pos1, cent], axis=1)  # (feature_size, XX)
+        x = np.concatenate([Z[:, None], cent, pos1 - cent, dist[:, None] ], axis=1)  # (feature_size, XX)
+
         # ---- graph edges: fully connected ≤ cutoff ----
         pos = torch.tensor(pos1, dtype=torch.float)
-        pdist = torch.cdist(pos[None], pos[None], p=2).squeeze(0)
-        edge_mask = pdist <= cutoff
-
+        pdist1 = torch.cdist(pos[None], pos[None], p=2).squeeze(0)
+        edge_mask1 = pdist1 <= cutoff
         pos = torch.tensor(pos2, dtype=torch.float)
-        pdist = torch.cdist(pos[None], pos[None], p=2).squeeze(0)
-        edge_mask2 = pdist <= cutoff
-        edge_mask = torch.logical_or(edge_mask,edge_mask2)
-
-        edge_index = dense_to_sparse(edge_mask)[0]          # 2 × E
-        edge_attr = pdist[edge_mask].unsqueeze(-1)          # (E, 1)
+        pdist2 = torch.cdist(pos[None], pos[None], p=2).squeeze(0)
+        edge_mask2 = pdist2 <= cutoff
+        #pos = torch.tensor(cent, dtype=torch.float)
+        #pdist3 = torch.cdist(pos[None], pos[None], p=2).squeeze(0)
+        #edge_mask3 = pdist3 <= cutoff
+        
+        edge_mask = torch.logical_or(edge_mask1,edge_mask2) 
+        #edge_mask = torch.ones(edge_mask1.shape, dtype=torch.bool)  # shape (N, N)
+        #pdist = torch.stack([pdist1, pdist3, pdist2], dim=-1)   # shape: (N, N, 3)
+        pdist = pdist2-pdist1
+        
+        edge_index = dense_to_sparse(edge_mask)[0]    # output dim should be (2,E)      
+        edge_attr = pdist[edge_mask].unsqueeze(-1)    # output dim should be (E,1)
         
         # ---- build batch vector (every node in this sample = 0) ----
         n_real = int(mask.sum())                              # number of real atoms       
@@ -314,7 +321,6 @@ class Structure_feature:
         dist_mask = pdist <= cutoff
         
         weight  = np.exp(-dist_2d**2 / (2 * sigma**2))  # Gaussian weight
-
         
         if ts is not None:
             tgt, _, _    = self.pad_or_truncate(ts)
