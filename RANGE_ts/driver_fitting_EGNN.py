@@ -31,7 +31,7 @@ os.environ['KMP_DUPLICATE_LIB_OK'] = 'True'
 parser = argparse.ArgumentParser()
 parser.add_argument('--feature', type=int, default=64, help='max feature size')
 parser.add_argument('--hidden',  type=int, default=32, help='hidden layer size')
-parser.add_argument('--nlayer',  type=int, default=2,  help='Num of layers')
+parser.add_argument('--nlayer',  type=int, default=1,  help='Num of layers')
 args = parser.parse_args()
 
 feature_size = args.feature
@@ -46,7 +46,7 @@ n_layer = args.nlayer
 
 # ---------------- Data setting part ---------------
 #structure_path='C:/Users/d2j/OneDrive - Oak Ridge National Laboratory/Research_folder/Project_002_Glob_optimizer/Transition_search/Converted_dataset/'
-structure_path = '../Converted_dataset/'
+structure_path = '../../Converted_dataset/'
 
 data_path1 = 'transition1x_TS/'
 data_path3 = 'oc20neb_TS_IndexCheckedForTS/'
@@ -64,7 +64,7 @@ input_xyz , name_tag = input_xyz1 , 'trans1x'
 #input_xyz = input_xyz[:10]
 
 # ---------------- Feature part ---------------
-output_data_path = 'Saved_feature-'+name_tag+'.pkl'
+output_data_path = '../Saved_feature-'+name_tag+'.pkl'
 #feature_size = 64
 
 # Initialize feature from scratch and save/update feature instance
@@ -94,7 +94,7 @@ else:
 |_____________________________________________|
 """
 # ---------------- ML part, global parameter---------------
-hp = {"node_in": 8, "hidden": hidden_layer_size, "edge_in": 1, "n_layer": n_layer, "max_feature_dim": feature_size}
+hp = {"node_in": 7, "hidden": hidden_layer_size, "edge_in": 1, "n_layer": n_layer, "max_feature_dim": feature_size}
 lr_start = 1e-3
 batch_size = 128
 max_epochs = 200
@@ -197,7 +197,7 @@ axs[2].plot( [data[0][0],data[0][-1]], [test_rmse,test_rmse], color='b')
 axs[2].set_ylim( test_rmse*0.8, test_rmse*1.2 )
 
 plt.savefig("learning_curve.png", dpi=200)
-plt.show()
+#plt.show()
 
 with open('lc-'+model_pt[:-3]+'.log', 'w') as f1:
     f1.write("epoch, train MAE (Å), val MAE (Å), train RMSE (Å), val RMSE (Å) \n")

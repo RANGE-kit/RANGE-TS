@@ -268,9 +268,9 @@ class Structure_feature:
         pos2, _, _    = self.pad_or_truncate(prod)
         # ---- node features ----
         cent = (pos1 + pos2) / 2
-        dist = np.linalg.norm(pos1 - cent, axis=1)
+        #dist = np.linalg.norm(pos1 - cent, axis=1)
         #x = np.concatenate([Z[:, None], pos1, pos2, dist[:, None]], axis=1)  # (feature_size, 8)
-        x = np.concatenate([Z[:, None], cent, pos1 - cent, dist[:, None] ], axis=1)  # (feature_size, XX)
+        x = np.concatenate([Z[:, None], cent, pos1 - cent ], axis=1)  # (feature_size, XX)
 
         # ---- graph edges: fully connected ≤ cutoff ----
         pos = torch.tensor(pos1, dtype=torch.float)
@@ -286,7 +286,7 @@ class Structure_feature:
         edge_mask = torch.logical_or(edge_mask1,edge_mask2) 
         #edge_mask = torch.ones(edge_mask1.shape, dtype=torch.bool)  # shape (N, N)
         #pdist = torch.stack([pdist1, pdist3, pdist2], dim=-1)   # shape: (N, N, 3)
-        pdist = pdist2-pdist1
+        pdist = pdist2 - pdist1
         
         edge_index = dense_to_sparse(edge_mask)[0]    # output dim should be (2,E)      
         edge_attr = pdist[edge_mask].unsqueeze(-1)    # output dim should be (E,1)
