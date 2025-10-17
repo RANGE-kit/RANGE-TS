@@ -29,8 +29,8 @@ os.environ['KMP_DUPLICATE_LIB_OK'] = 'True'
 |_____________________________________________|
 """
 parser = argparse.ArgumentParser()
-parser.add_argument('--feature', type=int, default=64, help='max feature size')
-parser.add_argument('--hidden',  type=int, default=32, help='hidden layer size')
+parser.add_argument('--feature', type=int, default=36, help='max feature size')
+parser.add_argument('--hidden',  type=int, default=16, help='hidden layer size')
 parser.add_argument('--nlayer',  type=int, default=1,  help='Num of layers')
 args = parser.parse_args()
 
@@ -46,7 +46,7 @@ n_layer = args.nlayer
 
 # ---------------- Data setting part ---------------
 #structure_path='C:/Users/d2j/OneDrive - Oak Ridge National Laboratory/Research_folder/Project_002_Glob_optimizer/Transition_search/Converted_dataset/'
-structure_path = '../../Converted_dataset/'
+structure_path = '../Converted_dataset/'
 
 data_path1 = 'transition1x_TS/'
 data_path3 = 'oc20neb_TS_IndexCheckedForTS/'
@@ -61,10 +61,10 @@ input_xyz3 = sorted([ os.path.join(input_structure_path3,f) for f in os.listdir(
 input_xyz , name_tag = input_xyz1 , 'trans1x'
 #input_xyz , name_tag = input_xyz3 , 'oc20neb'
 #input_xyz , name_tag = [input_xyz1, input_xyz3] , 'ocb-t1x'
-#input_xyz = input_xyz[:10]
+#input_xyz = input_xyz[:1000]
 
 # ---------------- Feature part ---------------
-output_data_path = '../Saved_feature-'+name_tag+'.pkl'
+output_data_path = 'Saved_feature-'+name_tag+'.pkl'
 #feature_size = 64
 
 # Initialize feature from scratch and save/update feature instance
@@ -96,8 +96,8 @@ else:
 # ---------------- ML part, global parameter---------------
 hp = {"node_in": 7, "hidden": hidden_layer_size, "edge_in": 1, "n_layer": n_layer, "max_feature_dim": feature_size}
 lr_start = 1e-3
-batch_size = 128
-max_epochs = 200
+batch_size = 32
+max_epochs = 20
 
 model_pt_header = f"best_egnn-{name_tag}"
 current_model_pt, model_pt = determine_model_name(model_pt_header)
@@ -160,8 +160,8 @@ for epoch in range(start_epoch, max_epochs + 1):
     if tr_loss_mae < best:
         best = tr_loss_mae
         #torch.save(model.state_dict(), model_pt)
-        torch.save( {"epoch": epoch, "optimizer_state": opt.state_dict(), "scheduler_state": sched.state_dict(),
-                     "best_loss": best, "hp": hp, "model_state": model.state_dict() }, model_pt)
+        #torch.save( {"epoch": epoch, "optimizer_state": opt.state_dict(), "scheduler_state": sched.state_dict(),
+        #             "best_loss": best, "hp": hp, "model_state": model.state_dict() }, model_pt)
         patience = 0
     else:
         patience += 1
@@ -196,13 +196,13 @@ axs[2].plot( data[0], data[4], color='g')
 axs[2].plot( [data[0][0],data[0][-1]], [test_rmse,test_rmse], color='b')
 axs[2].set_ylim( test_rmse*0.8, test_rmse*1.2 )
 
-plt.savefig("learning_curve.png", dpi=200)
-#plt.show()
+#plt.savefig("learning_curve.png", dpi=200)
+plt.show()
 
-with open('lc-'+model_pt[:-3]+'.log', 'w') as f1:
-    f1.write("epoch, train MAE (Å), val MAE (Å), train RMSE (Å), val RMSE (Å) \n")
-    for t in performance_track:
-        f1.write( f"{t[0]:03d}   {t[1]:.5f}   {t[2]:.5f}   {t[3]:.5f}   {t[4]:.5f} \n" )
+#with open('lc-'+model_pt[:-3]+'.log', 'w') as f1:
+#    f1.write("epoch, train MAE (Å), val MAE (Å), train RMSE (Å), val RMSE (Å) \n")
+#    for t in performance_track:
+#        f1.write( f"{t[0]:03d}   {t[1]:.5f}   {t[2]:.5f}   {t[3]:.5f}   {t[4]:.5f} \n" )
 
 exit()
 

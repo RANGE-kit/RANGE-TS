@@ -63,18 +63,20 @@ class EGNN(nn.Module):
             h = h + layer(h, edge_index, edge_attr)   # residual
         coord = self.out(h)                            # (N, 3)  (sparse)
         # ---- reshape to dense (B, Nmax, 3) for masked loss ----
-        #coord, mask = to_dense_batch(coord, data.batch, max_num_nodes=self.nmax)
-        coord, mask = to_dense_batch(coord, data.batch, max_num_nodes=data.mask.sum())
+        coord, mask = to_dense_batch(coord, data.batch, max_num_nodes=self.nmax)
+        mask = data.mask.reshape(mask.shape)
         return coord, mask
     
 
 # ---------- masked loss ----------
 def masked_loss(pred, tgt, mask, batch):
     tgt_dense, _ = to_dense_batch(tgt, batch, max_num_nodes=mask.size(1))
-    loss = F.l1_loss(pred, tgt_dense, reduction='none')
-    mae_masked = (loss * mask.unsqueeze(-1)).sum() / mask.sum()
+    # MAE
+    loss = torch.mean( torch.abs(pred - tgt_dense), dim=2)  # shape B, Nmax
+    mae_masked = (loss*mask).sum() / mask.sum()   # masked loss in this batch
     # Mean Squared Error
-    loss = ( (pred-tgt_dense)**2 *mask.unsqueeze(-1) ).sum() / mask.sum()
+    loss = torch.mean( (pred-tgt_dense)**2, dim=2)  # shape B, Nmax
+    loss = (loss*mask).sum() / mask.sum()  # MSE
     rmse_masked = torch.sqrt(loss)
     return mae_masked, rmse_masked
 
@@ -82,7 +84,7 @@ def masked_loss(pred, tgt, mask, batch):
 def train_epoch(model, loader, optimizer, device):
     model.train()
     total_mae, total_rmse = 0., 0.
-    for data in loader:
+    for n, data in enumerate(loader):
         data = data.to(device)
         optimizer.zero_grad()
         pred, mask = model(data)
@@ -91,6 +93,7 @@ def train_epoch(model, loader, optimizer, device):
         optimizer.step()
         total_mae += loss_mae.item() * data.num_graphs
         total_rmse += loss_rmse.item() * data.num_graphs
+        
     return total_mae/len(loader.dataset) , total_rmse/len(loader.dataset)
 
 def validate(model, loader, device):
