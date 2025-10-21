@@ -328,17 +328,20 @@ class Structure_feature:
     
     
     # 2.1 Generate dataset
-    def generate_dataset_representation(self, method=1):
+    def generate_dataset_representation(self, method=1, cutoff=5):
         trajectory_features = []
         for traj in self.active_trajectories:
             # atoms to feature
-            feature = self.atoms_to_graph( traj[0], traj[2], traj[1] ) 
+            if method==1:
+                feature = self.atoms_to_graph( traj[0], traj[2], traj[1], cutoff=cutoff ) 
+            else:
+                raise ValueError('Method setting not supported')
             trajectory_features.append( feature )
         self.trajectory_features = trajectory_features
             
-    def generate_single_representation(self, input_reac, input_prod): # They are preprocessed
+    def generate_single_representation(self, input_reac, input_prod, cutoff=5): # They are preprocessed
         # atoms to feature
-        feature = self.atoms_to_graph( input_reac, input_prod, None ) 
+        feature = self.atoms_to_graph( input_reac, input_prod, None, cutoff=cutoff ) 
         feature.batch = torch.zeros(len(feature.x), dtype=torch.long)   # single graph
         return feature
             

@@ -38,6 +38,8 @@ feature_size = args.feature
 hidden_layer_size = args.hidden
 n_layer = args.nlayer
 
+print( args )
+
 """
  ______________________________________________
 |-- driver for data generation --------|
@@ -46,7 +48,7 @@ n_layer = args.nlayer
 
 # ---------------- Data setting part ---------------
 #structure_path='C:/Users/d2j/OneDrive - Oak Ridge National Laboratory/Research_folder/Project_002_Glob_optimizer/Transition_search/Converted_dataset/'
-structure_path = '../Converted_dataset/'
+structure_path = '../../Converted_dataset/'
 
 data_path1 = 'transition1x_TS/'
 data_path3 = 'oc20neb_TS_IndexCheckedForTS/'
@@ -64,7 +66,7 @@ input_xyz , name_tag = input_xyz1 , 'trans1x'
 #input_xyz = input_xyz[:1000]
 
 # ---------------- Feature part ---------------
-output_data_path = 'Saved_feature-'+name_tag+'.pkl'
+output_data_path = '../Saved_feature-'+name_tag+'.pkl'
 #feature_size = 64
 
 # Initialize feature from scratch and save/update feature instance
@@ -75,7 +77,7 @@ if not os.path.exists(output_data_path):
     struct_feat.load_trajectories(input_xyz)
     struct_feat.compute_feature_lists(cutoff=3.0, move_thr=0.2)
     struct_feat.generate_active_traj(output_data_path=None)
-    struct_feat.generate_dataset_representation()
+    struct_feat.generate_dataset_representation(cutoff=3.0)
  
     with open(output_data_path, "wb") as f1:
         pickle.dump(struct_feat, f1)
@@ -96,8 +98,8 @@ else:
 # ---------------- ML part, global parameter---------------
 hp = {"node_in": 7, "hidden": hidden_layer_size, "edge_in": 1, "n_layer": n_layer, "max_feature_dim": feature_size}
 lr_start = 1e-3
-batch_size = 32
-max_epochs = 20
+batch_size = 128
+max_epochs = 1000
 
 model_pt_header = f"best_egnn-{name_tag}"
 current_model_pt, model_pt = determine_model_name(model_pt_header)
@@ -125,8 +127,7 @@ else: #  Restart training
     print(f"Reload ML model from {current_model_pt}...")
     ckpt = torch.load(current_model_pt, map_location=device)
     model = EGNN(**ckpt["hp"]).to(device)
-    model.load_state_dict(ckpt["model_state"])
-    #model = EGNN(node_in=8, hidden=64, edge_in=1, n_layer=3, max_feature_dim=feature_size).to(device)
+    model.load_state_dict( ckpt["model_state"] )
     #model.load_state_dict(torch.load(checkpoint, map_location=device))
     model.eval()
 
@@ -159,9 +160,9 @@ for epoch in range(start_epoch, max_epochs + 1):
     performance_track.append( [epoch, tr_loss_mae, vl_loss_mae, tr_loss_rmse, vl_loss_rmse] )
     if tr_loss_mae < best:
         best = tr_loss_mae
-        #torch.save(model.state_dict(), model_pt)
-        #torch.save( {"epoch": epoch, "optimizer_state": opt.state_dict(), "scheduler_state": sched.state_dict(),
-        #             "best_loss": best, "hp": hp, "model_state": model.state_dict() }, model_pt)
+        torch.save(model.state_dict(), model_pt)
+        torch.save( {"epoch": epoch, "optimizer_state": opt.state_dict(), "scheduler_state": sched.state_dict(),
+                     "best_loss": best, "hp": hp, "model_state": model.state_dict() }, model_pt)
         patience = 0
     else:
         patience += 1
@@ -197,12 +198,12 @@ axs[2].plot( [data[0][0],data[0][-1]], [test_rmse,test_rmse], color='b')
 axs[2].set_ylim( test_rmse*0.8, test_rmse*1.2 )
 
 #plt.savefig("learning_curve.png", dpi=200)
-plt.show()
+#plt.show()
 
-#with open('lc-'+model_pt[:-3]+'.log', 'w') as f1:
-#    f1.write("epoch, train MAE (Å), val MAE (Å), train RMSE (Å), val RMSE (Å) \n")
-#    for t in performance_track:
-#        f1.write( f"{t[0]:03d}   {t[1]:.5f}   {t[2]:.5f}   {t[3]:.5f}   {t[4]:.5f} \n" )
+with open('lc-'+model_pt[:-3]+'.log', 'w') as f1:
+    f1.write("epoch, train MAE (Å), val MAE (Å), train RMSE (Å), val RMSE (Å) \n")
+    for t in performance_track:
+        f1.write( f"{t[0]:03d}   {t[1]:.5f}   {t[2]:.5f}   {t[3]:.5f}   {t[4]:.5f} \n" )
 
 exit()
 
