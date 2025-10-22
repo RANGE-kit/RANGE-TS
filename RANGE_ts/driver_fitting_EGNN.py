@@ -42,7 +42,7 @@ print( args )
 
 """
  ______________________________________________
-|-- driver for data generation --------|
+|-- driver for data generation --------       |
 |_____________________________________________|
 """
 
@@ -60,9 +60,9 @@ input_xyz1 = sorted([ os.path.join(input_structure_path1,f) for f in os.listdir(
 input_xyz3 = sorted([ os.path.join(input_structure_path3,f) for f in os.listdir(input_structure_path3) if '.xyz' in f ])
 
 # Final input: pick one
-input_xyz , name_tag = input_xyz1 , 'trans1x'
+#input_xyz , name_tag = input_xyz1 , 'trans1x'
 #input_xyz , name_tag = input_xyz3 , 'oc20neb'
-#input_xyz , name_tag = [input_xyz1, input_xyz3] , 'ocb-t1x'
+input_xyz , name_tag = [input_xyz1, input_xyz3] , 'bothset'
 #input_xyz = input_xyz[:1000]
 
 # ---------------- Feature part ---------------

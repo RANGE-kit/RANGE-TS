@@ -96,7 +96,7 @@ def predict_ts(input_reac, input_prod, Struct_feature_class, device ):
     ts_pred = input_reac.copy()    # The original structure system
     ts_pred.positions = (input_reac.get_positions() + input_prod.get_positions())/2.0 # The center point (interpolation of reac/prod)
     ts_pred[active].positions = ts.get_positions()   # Update active atom coord
-    return ts_pred
+    return ts_pred , active 
 
 # Now predict the input structures
 output_db = 'output.db'
@@ -104,21 +104,28 @@ if os.path.exists(output_db):
     os.remove(output_db)
 db = connect(output_db)
 
-total_mae, total_rmse = [],[]
+total_mae, total_rmse, total_dmae = [],[],[]
 for n, f in enumerate(input_xyz):
     reac = read(str(f), index="0")
     prod = read(str(f), index="2")
-    ts = predict_ts(reac, prod, struct_feat, device)
-    ts.wrap()
-    
+    ts, active_atoms_index = predict_ts(reac, prod, struct_feat, device)
     ts_ref = read(str(f), index="1")
-    ts_ref.wrap()
-    
+
+    #ts.wrap()
+    #ts_ref.wrap()
+    ts, ts_ref = ts[active_atoms_index], ts_ref[active_atoms_index]  # if we consider the error in active atoms 
+
     error_mae  = np.mean( np.abs(ts.positions - ts_ref.positions) ) 
     error_rmse = np.sqrt( np.mean( (ts.positions-ts_ref.positions)**2 ) ) 
     total_mae.append( error_mae )
     total_rmse.append( error_rmse )
     print( f'Prediction MAE and RMSE: {error_mae:.3f}  {error_rmse:.3f} for system {n}' )
+
+    # D-MAE
+    dists_ts = ts.get_all_distances()
+    dists_ts_ref = ts_ref.get_all_distances()
+    error_dmae = np.mean( np.abs(dists_ts - dists_ts_ref) )
+    total_dmae.append( error_dmae )
 
     #write( f'test-{n}.xyz', [ts,ts_ref] )
     db.write(ts,     data={'index':n, 'name':f, 'type':'Predicted'})
@@ -127,9 +134,17 @@ for n, f in enumerate(input_xyz):
 # Comput: Standard Error of the Mean (SEM)
 mae_avg  = np.mean(total_mae)
 rmse_avg = np.mean(total_rmse)
+dmae_avg = np.mean(total_dmae)
+
 mae_std_dev  = np.std(total_mae, ddof=1) 
 rmse_std_dev = np.std(total_rmse, ddof=1)
+dmae_std_dev = np.std(total_dmae, ddof=1)
+
 mae_sem  =  mae_std_dev / np.sqrt(len(total_mae))
 rmse_sem = rmse_std_dev / np.sqrt(len(total_rmse))
+dmae_sem = dmae_std_dev / np.sqrt(len(total_dmae))
+
 print( f'Average:  MAE =  {mae_avg:.3f} +/- {mae_sem:.3f}' )
 print( f'Average: RMSE = {rmse_avg:.3f} +/- {rmse_sem:.3f}' )
+print( f'Average: DMAE = {dmae_avg:.3f} +/- {dmae_sem:.3f}' )
+

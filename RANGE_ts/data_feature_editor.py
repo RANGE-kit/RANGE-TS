@@ -260,6 +260,8 @@ class Structure_feature:
             pos = pos[-self.max_feature_dim:]
             atomic_nums = atomic_nums[-self.max_feature_dim:]
             mask = np.ones(self.max_feature_dim, dtype=bool)
+        else:
+            mask = np.ones(self.max_feature_dim, dtype=bool)
         return pos, atomic_nums, mask
     
     # 1.1 atom to graph
