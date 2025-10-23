@@ -77,7 +77,7 @@ if not os.path.exists(output_data_path):
     struct_feat.load_trajectories(input_xyz)
     struct_feat.compute_feature_lists(cutoff=3.0, move_thr=0.2)
     struct_feat.generate_active_traj(output_data_path=None)
-    struct_feat.generate_dataset_representation(cutoff=3.0)
+    struct_feat.generate_dataset_representation(cutoff=5.0)
  
     with open(output_data_path, "wb") as f1:
         pickle.dump(struct_feat, f1)

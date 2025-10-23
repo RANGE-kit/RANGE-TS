@@ -2,7 +2,8 @@
 
 f=$1
 ##tag=t1x
-tag=oc20neb
+##tag=oc20neb
+tag=bothset
 
 mkdir -p task-001-$tag-f$f-h32-n1
 mkdir -p task-002-$tag-f$f-h32-n2
