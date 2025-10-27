@@ -5,7 +5,7 @@ Created on Mon Sep 22 09:57:00 2025
 @author: d2j
 """
 from data_feature_editor import Structure_feature
-from model_EGNN import EGNN  ##, train_epoch, validate, split_data
+from model_EGNN import EGNN, split_data ##, train_epoch, validate
 
 from ase.io import read, write
 from ase.db import connect
@@ -28,11 +28,15 @@ os.environ['KMP_DUPLICATE_LIB_OK'] = 'True'
 |_____________________________________________|
 """
 parser = argparse.ArgumentParser()
-parser.add_argument('--feature', type=int, default=36, help='max feature size')
-parser.add_argument('--model',   type=str, help='model path')
+parser.add_argument('--feature', type=int, help='max feature size')
+parser.add_argument('--cut_atoms', type=float, help='cutoff for active atoms')
+parser.add_argument('--cut_graph', type=float, help='cutoff for graph neighbor')
+parser.add_argument('--model',   type=str, help='model path', default='best.pt')
 args = parser.parse_args()
 print( args )
 
+cutoff_atoms = args.cut_atoms
+cutoff_graph = args.cut_graph
 """
  ______________________________________________
 |-- driver for model/data setting --------|
@@ -44,8 +48,14 @@ struct_feat = Structure_feature(max_feature_dim=feature_size)  # initialize
 
 # Load trained model
 current_model_pt = args.model
-if not os.path.exists(current_model_pt):
-    raise ValueError('Model path is invalid')
+if os.path.exists(current_model_pt): # The exact path to model
+    pass
+else:
+    current_model_pt = [ f for f in os.listdir('./') if '.pt' in f ] # A path that has a pt file
+    if len(current_model_pt)==1:
+        current_model_pt = current_model_pt[0]
+    else:
+        raise ValueError('Model path is invalid')
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 print(f"Read ML model from {current_model_pt}...")
@@ -55,32 +65,47 @@ model.load_state_dict( ckpt["model_state"] )
 model.eval()
 
 print('Model information: ')
+log_file = []
 total_num_para = 0
 for name, param in model.named_parameters():
     if param.requires_grad:
         print(f"{name:40s} {param.numel():,}")
+        log_file.append( f"{name:40s} {param.numel():,}"+"\n" )
         total_num_para += param.numel()
 print(f"Total num of parameters: {total_num_para}")
+log_file.append( "Total num of parameters: {total_num_para} \n" )
+
 
 # Load data to-be-predicted
-structure_path = './Converted_dataset/'
+structure_path = '../../../Converted_dataset/'
 input_structure_path1 = structure_path + 'transition1x_TS/'
 input_structure_path3 = structure_path + 'oc20neb_TS_IndexCheckedForTS/'
 input_xyz1 = sorted([ os.path.join(input_structure_path1,f) for f in os.listdir(input_structure_path1) if '.xyz' in f ])
 input_xyz3 = sorted([ os.path.join(input_structure_path3,f) for f in os.listdir(input_structure_path3) if '.xyz' in f ])
 
-input_xyz , name_tag = input_xyz1 , 'trans1x'
-input_xyz = input_xyz[:1000]
+#input_xyz , name_tag = input_xyz1 , 'trans1x'
+input_xyz , name_tag = input_xyz3 , 'oc20neb'
+#input_xyz , name_tag = [input_xyz1, input_xyz3] , 'bothset'
+#input_xyz = input_xyz[:1000]
+
+# (If needed) Recover the data split used to train/test/validate the model
+if isinstance(input_xyz[0], list):
+    input_data = []
+    for inp in input_xyz:
+        input_data += inp
+else:
+    input_data = input_xyz
+data_splits = split_data(input_data, test_size=0.2, val_size=0.2, seed=42, input_format=input_xyz)
 
 """
  ______________________________________________
 |-- driver for prediction  --------|
 |_____________________________________________|
 """
-def predict_ts(input_reac, input_prod, Struct_feature_class, device ):
+def predict_ts(input_reac, input_prod, Struct_feature_class, cutoff_active_atoms, cutoff_graph_ngb, device, input_ts_true=None ):
     # Data preparation
-    active_reac, active_prod, active, center, R, t = struct_feat.generate_active_double_ends(input_reac,input_prod) # preprocess
-    data = struct_feat.generate_single_representation(active_reac, active_prod) # to graph feature
+    active_reac, active_prod, active, center, R, t = Struct_feature_class.generate_active_double_ends(input_reac,input_prod, cutoff_active_atoms) # preprocess
+    data = Struct_feature_class.generate_single_representation(active_reac, active_prod, cutoff_graph_ngb) # to graph feature
     n_real = int(data.mask.sum())     # remove padding → (n_real, 3)
     # The forward pass of ML
     with torch.no_grad():
@@ -96,55 +121,80 @@ def predict_ts(input_reac, input_prod, Struct_feature_class, device ):
     ts_pred = input_reac.copy()    # The original structure system
     ts_pred.positions = (input_reac.get_positions() + input_prod.get_positions())/2.0 # The center point (interpolation of reac/prod)
     ts_pred[active].positions = ts.get_positions()   # Update active atom coord
-    return ts_pred , active 
+    # In the active space:
+    if input_ts_true is not None:
+        active_traj_true = Struct_feature_class.apply_relative_vectors([input_reac,input_ts_true,input_prod], active, center)  #
+        active_traj_true = [ Struct_feature_class.apply_R_and_t(f, R, t) for f in active_traj_true ]  # Final 
+    else:
+        active_traj_true = None
+    return ts_pred , active, [active_ts, active_traj_true[1]] # the final TS, and the active list of atoms, and the comparison of pred/true active TS
 
 # Now predict the input structures
-output_db = 'output.db'
-if os.path.exists(output_db):
-    os.remove(output_db)
-db = connect(output_db)
+output_db_header = f"output_{name_tag}_"
+for typ in [ 'train_data', 'val_data', 'test_data' ]:
+    data = data_splits[typ]
+    output_db = output_db_header + typ + '.db'
+    output_log = output_db_header + typ + '.log'
 
-total_mae, total_rmse, total_dmae = [],[],[]
-for n, f in enumerate(input_xyz):
-    reac = read(str(f), index="0")
-    prod = read(str(f), index="2")
-    ts, active_atoms_index = predict_ts(reac, prod, struct_feat, device)
-    ts_ref = read(str(f), index="1")
+    if os.path.exists(output_db):
+        os.remove(output_db)
+    db = connect(output_db)
 
-    #ts.wrap()
-    #ts_ref.wrap()
-    ts, ts_ref = ts[active_atoms_index], ts_ref[active_atoms_index]  # if we consider the error in active atoms 
+    total_mae, total_rmse, total_dmae = [],[],[]
+    for n, f in enumerate(data):
+        reac, ts_true, prod = read(str(f), index=":")
+        # a prediction without known truth
+        #ts_pred, active_atoms_index, _  = predict_ts(reac, prod, struct_feat, cutoff_atoms, cutoff_graph, device )
+        #ts, ts_ref = ts_pred[active_atoms_index], ts_true[active_atoms_index]  # if we consider the error in active atoms
+        # or a comparison of prediction with known truth
+        ts_pred, active_atoms_index, compare_TS  = predict_ts(reac, prod, struct_feat, cutoff_atoms, cutoff_graph, device, ts_true)
+        ts, ts_ref = compare_TS[0], compare_TS[1]  # if we consider the error in active atoms 
 
-    error_mae  = np.mean( np.abs(ts.positions - ts_ref.positions) ) 
-    error_rmse = np.sqrt( np.mean( (ts.positions-ts_ref.positions)**2 ) ) 
-    total_mae.append( error_mae )
-    total_rmse.append( error_rmse )
-    print( f'Prediction MAE and RMSE: {error_mae:.3f}  {error_rmse:.3f} for system {n}' )
+        error_mae  = np.mean( np.abs(ts.positions - ts_ref.positions) ) 
+        error_rmse = np.sqrt( np.mean( (ts.positions-ts_ref.positions)**2 ) ) 
+        total_mae.append( error_mae )
+        total_rmse.append( error_rmse )
+        #print( f'Prediction MAE and RMSE: {error_mae:.3f}  {error_rmse:.3f} for system {n}' )
 
-    # D-MAE
-    dists_ts = ts.get_all_distances()
-    dists_ts_ref = ts_ref.get_all_distances()
-    error_dmae = np.mean( np.abs(dists_ts - dists_ts_ref) )
-    total_dmae.append( error_dmae )
+        # D-MAE
+        dists_ts = ts.get_all_distances(mic=True)
+        dists_ts_ref = ts_ref.get_all_distances()
+        error_dmae = np.mean( np.abs(dists_ts - dists_ts_ref) )
+        total_dmae.append( error_dmae )
 
-    #write( f'test-{n}.xyz', [ts,ts_ref] )
-    db.write(ts,     data={'index':n, 'name':f, 'type':'Predicted'})
-    db.write(ts_ref, data={'index':n, 'name':f, 'type':'True'})
-    
-# Comput: Standard Error of the Mean (SEM)
-mae_avg  = np.mean(total_mae)
-rmse_avg = np.mean(total_rmse)
-dmae_avg = np.mean(total_dmae)
+        #write( f'test-{n}.xyz', [ts,ts_ref] )
+        ts_true.wrap()
+        ts_pred.wrap()
+        db.write(ts_pred,  data={'index':n, 'name':f, 'type':'Predicted'})
+        db.write(ts_true,  data={'index':n, 'name':f, 'type':'True'})
 
-mae_std_dev  = np.std(total_mae, ddof=1) 
-rmse_std_dev = np.std(total_rmse, ddof=1)
-dmae_std_dev = np.std(total_dmae, ddof=1)
+    with open(output_log, 'w') as f1:
+        for n in range( len(data) ):
+            line = f"{n},{total_mae[n]},{total_rmse[n]},{total_dmae[n]}"+"\n"
+            f1.write( line )
+ 
+    print(f"=== Summary of {typ} ===")
+    # Comput: Standard Error of the Mean (SEM)
+    mae_avg  = np.mean(total_mae)
+    rmse_avg = np.mean(total_rmse)
+    dmae_avg = np.mean(total_dmae)
 
-mae_sem  =  mae_std_dev / np.sqrt(len(total_mae))
-rmse_sem = rmse_std_dev / np.sqrt(len(total_rmse))
-dmae_sem = dmae_std_dev / np.sqrt(len(total_dmae))
+    mae_std_dev  = np.std(total_mae, ddof=1) 
+    rmse_std_dev = np.std(total_rmse, ddof=1)
+    dmae_std_dev = np.std(total_dmae, ddof=1)
 
-print( f'Average:  MAE =  {mae_avg:.3f} +/- {mae_sem:.3f}' )
-print( f'Average: RMSE = {rmse_avg:.3f} +/- {rmse_sem:.3f}' )
-print( f'Average: DMAE = {dmae_avg:.3f} +/- {dmae_sem:.3f}' )
+    mae_sem  =  mae_std_dev / np.sqrt(len(total_mae))
+    rmse_sem = rmse_std_dev / np.sqrt(len(total_rmse))
+    dmae_sem = dmae_std_dev / np.sqrt(len(total_dmae))
+
+    print( f'Average:  MAE =  {mae_avg:.3f} +/- {mae_sem:.3f}' )
+    print( f'Average: RMSE = {rmse_avg:.3f} +/- {rmse_sem:.3f}' )
+    print( f'Average: DMAE = {dmae_avg:.3f} +/- {dmae_sem:.3f}' )
+    log_file.append( f'Average:  MAE =  {mae_avg:.3f} +/- {mae_sem:.3f} \n' )
+    log_file.append( f'Average: RMSE = {rmse_avg:.3f} +/- {rmse_sem:.3f} \n' )
+    log_file.append( f'Average: DMAE = {dmae_avg:.3f} +/- {dmae_sem:.3f} \n' )
+
+with open('Model_info.log','w') as f1:
+    for line in log_file:
+        f1.write( line )
 

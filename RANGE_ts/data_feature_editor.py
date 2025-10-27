@@ -235,8 +235,8 @@ class Structure_feature:
                 output_name = os.path.join( output_data_path, os.path.basename(output_name) )
                 write( output_name, traj) 
                 
-    def generate_active_double_ends(self, input_reac, input_prod): # Same as generate_active_traj, but apply to only one traj
-        active, center, R, t = self.compute_active_info(input_reac, input_prod, cutoff=3.0, move_thr=0.2)
+    def generate_active_double_ends(self, input_reac, input_prod, cutoff_active): # Same as generate_active_traj, but apply to only one traj
+        active, center, R, t = self.compute_active_info(input_reac, input_prod, cutoff=cutoff_active, move_thr=0.2)
         active_traj = self.apply_relative_vectors([input_reac, input_prod], active, center) 
         active_traj = [ self.apply_R_and_t(f, R, t) for f in active_traj ]  # Final reac and prod
         return active_traj[0], active_traj[1], active, center, R, t  # Preprocessed reac and prod is ready
