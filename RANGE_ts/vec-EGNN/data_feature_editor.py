@@ -1,0 +1,490 @@
+# -*- coding: utf-8 -*-
+"""
+Created on Thu Sep 18 19:01:39 2025
+
+@author: d2j
+
+Light-weight dataset builder with all helpers wrapped in class StructureManipulation
+Trajectory → one (3, M, 4) rgbA file per molecule; active-atom Kabsch; ASE-only rotation;
+keeps inverse data (R, t, inv_order) for perfect reconstruction.
+"""
+
+import json, numpy as np, pathlib, os
+
+from ase.io import read, write
+from ase import Atoms
+from ase.neighborlist import NeighborList
+from ase.geometry import find_mic
+
+import torch
+import torch.nn.functional as F
+
+from torch_geometric.utils import dense_to_sparse
+from torch_geometric.data import Data
+
+
+class Structure_feature:
+    """Encapsulates alignment, ordering, rgbA conversion and inverse operations."""
+
+    def __init__(self, max_feature_dim: int = 100, scalers=None):
+        self.max_feature_dim = max_feature_dim # corresponds to max num of active atoms. 100-->10*10 possible
+        self.scalers = scalers
+        
+    # ---------- load trajectories from a list of files ----------
+    def load_trajectories(self, file_list):
+        """
+        Parameters
+            file_list : list[trajectory files path]  XYZ trajectories (3 frames each)
+        Returns
+            trajectories : list[tuple[Atoms, Atoms, Atoms]]  (reactant, TS, product) per file
+            file_names   : list[pathlib.Path]                same order as input
+        """
+        print('Start loading trajectories')
+        trajectories, file_names = [], []
+        
+        if isinstance(file_list[0], list):  # if input is a list of data_list
+            for f_list in file_list:
+                for f in f_list:
+                    frames = read(str(f), index=":")
+                    if len(frames) != 3:
+                        raise ValueError(f"{f} does not contain 3 frames")
+                    else:
+                        trajectories.append(frames)
+                        file_names.append(f)
+        else:
+            for f in file_list:
+                frames = read(str(f), index=":")
+                if len(frames) != 3:
+                    raise ValueError(f"{f} does not contain 3 frames")
+                else:
+                    trajectories.append(frames)
+                    file_names.append(f)
+        print('Finish loading trajectories')
+        self.trajectories =  trajectories   # All trajectories from file
+        self.file_names = file_names        # The name of trajectories from file ( full path )
+
+    # ---------- For a 3-frame trajectory, find active atoms that changes from reactant to product, and their neighbors ----------
+    def compute_active_info(self, react: Atoms, prod: Atoms, cutoff: float = 3.0, move_thr: float = 0.2):
+        """
+        Need to know, given react and prod, what are 
+        (1) active: active atoms with certain order
+        (2) center: common center to be used for this reaction
+        (3) Two vectors to canonicalize the system for translation/rotation invariance
+        Then find out:
+        (1) The R and t to rotate structures, and translate 
+        """
+        # See what atoms moved
+        disp, _ = find_mic(prod.positions - react.positions, react.cell)   # displacement vector with MIC consideration.
+        disp_length = np.linalg.norm(disp, axis=1)  # The distance
+        moved = disp_length > move_thr
+
+        # Find what atoms are considered (active)
+        active = moved.copy() # True for active atoms
+        for at in [react, prod]: # Consider both reac and prod
+            nl = NeighborList([cutoff / 2.] * len(at), self_interaction=False, bothways=True)
+            nl.update(at)
+            for i in np.where(moved)[0]:
+                indices, _ = nl.get_neighbors(i)
+                active[indices] = True        
+        active = np.where(active)[0]   # 1-D index array for index of active atoms
+        
+        # The common center of two structures using active atoms
+        pos_react = react.positions[active]
+        pos_prod  = prod.positions[active]
+        common_center = np.mean( pos_react + pos_prod, axis=0 )/2.0  
+        
+        # Since we have displacement vector&distance computed already, we can compute invariant info
+        disp_length_active = disp_length[active]          # displacement distance, only consider the active atoms
+        Z_active = np.array(react.numbers)[active]        # atomic numbers
+        dist_to_center = np.linalg.norm( pos_react+pos_prod-2*common_center, axis=1) # distance to common center
+        # lexicographic sort:  displacement ↑,  Z ↑,  distance ↑
+        order_key = np.lexsort((dist_to_center,            # distance to common centre
+                                Z_active,                  # atomic number
+                                disp_length_active))       # displacement (primary key)
+        idx_max = order_key[-1]
+        idx_2nd = order_key[-2]        
+        if np.linalg.norm(np.cross(disp[active][idx_max], disp[active][idx_2nd])) < 1e-6:
+            idx_2nd = order_key[-3]        # fall back if still collinear
+        disp_largest        = disp[active][idx_max]
+        disp_second_largest = disp[active][idx_2nd]
+        
+        active = active[order_key]      # stable reorder
+        # To restore the order
+        #restored_active = np.empty_like(active)
+        #restored_active[order_key] = active
+        
+        # So far we get: active, disp_largest, disp_second_largest, translation_center
+        # Now get the rotation and translation information
+        ex = disp_largest / np.linalg.norm(disp_largest)               # X
+        ez = np.cross(disp_largest, disp_second_largest)           # perpendicular
+        ez /= np.linalg.norm(ez)                                   # Z
+        ey = np.cross(ez, ex)                                      # Y  (orthonormal)
+        # ensure d2 has positive Y component
+        if np.dot(disp_second_largest, ey) < 0:
+             ey *= -1
+             ez *= -1   # keep right-handed rule
+        Rwanted = np.stack([ex, ey, ez], axis=1)   # lab -> wanted
+        R = Rwanted.T                              # wanted -> lab  (inverse)
+        t = - (common_center @ R.T)           # This will move center to origin (R*r+t)
+        
+        if len(active) > self.max_feature_dim :
+            active = active[-self.max_feature_dim:]
+        return active, common_center, R, t
+      
+    # ---------- build transformation parameters ----------
+    def compute_feature_lists(self, cutoff=3.0, move_thr=0.2):
+        active_list, rotation_list, center_list, translation_list = [], [], [], []
+        for reac, _, prod in self.trajectories:
+            active, center, R, t = self.compute_active_info(reac, prod, cutoff, move_thr)
+            active_list.append( active )
+            center_list.append( center )
+            rotation_list.append(R)
+            translation_list.append(t)
+            if len(active) > self.max_feature_dim:
+                raise ValueError(f'The length of an active list {len(active_list)} is larger than max feature dim') 
+            #print( active )
+        print("Active list and Rotation/Translation info has been generated")
+        self.active_list = active_list              # The active list for each trajectory
+        self.rotation_list = rotation_list          # The Rotation matrix for each trajectory
+        self.translation_list = translation_list    # The Translation matrix for each trajectory
+        self.center_list = center_list              # The common center of the frames for each trajectory
+        
+    # ---------- Apply R and cog to another molecule ----------
+    def apply_R_and_t(self, mol: Atoms, R: np.ndarray, t: np.ndarray =[0,0,0]) -> Atoms:
+        new = mol.copy()
+        pos = new.positions
+        new.positions = (pos @ R.T) + t
+        #new.pbc = False
+        return new
+    
+    def reverse_R_and_t(self, mol_aligned: Atoms, R: np.ndarray, t: np.ndarray=[0,0,0]) -> Atoms:
+        new = mol_aligned.copy()
+        pos = new.positions
+        new.positions = (pos - t) @ R   # R.T @ (pos - t) 
+        return new    
+    
+    def apply_relative_vectors_for_frame(self, frame, center):
+        # This moves all frames to the center. new.pos + center will move back to original
+        d_xyz = frame.positions - center
+        v, d = find_mic(d_xyz, frame.cell, frame.pbc) # MIC
+        new = frame.copy()
+        new.positions = v + center
+        return  new
+    
+    def apply_relative_vectors(self, frames, act, center):
+        frames = [ self.apply_relative_vectors_for_frame(f[act], center) for f in frames ] 
+        cell = frames[0].cell
+        pbc = frames[0].pbc 
+        ref = frames[0].copy()
+        unwrapped = [ref]
+        for prev_at, curr_at in zip(frames[:-1], frames[1:]):
+            delta = curr_at.positions - prev_at.positions
+            delta_mic, _ = find_mic(delta, cell, pbc)
+            new_pos = unwrapped[-1].positions + delta_mic
+            new_at = curr_at.copy()
+            new_at.positions = new_pos
+            unwrapped.append(new_at)
+        return unwrapped
+            
+    # ---------- run R/t transformation and write if needed, to generate active trajectory ----------
+    def generate_active_traj(self, output_data_path=None):
+        print('Start generating the active trajectories')
+        active_trajectories = []
+        # Also need to know the scalars now
+        global_scalars = None
+        
+        for traj, act, centr, R, t, name in zip(self.trajectories, self.active_list, self.center_list, self.rotation_list, self.translation_list, self.file_names):
+            active_traj = self.apply_relative_vectors(traj, act, centr)  # To operate on the relative vectors, to remove PBC breaking substrates
+            active_traj = [ self.apply_R_and_t(f, R, t) for f in active_traj ]  # Now apply rotation.
+            active_trajectories.append(active_traj)
+            # To check the reverse rotation: This should print nothing
+            #for n, mol in enumerate(active_traj):
+            #    reverse = self.reverse_R_and_t(mol, R, t)            
+            #    reverse.wrap()
+            #    m2 = traj[n][act].copy() 
+            #    m2.wrap()
+            #    if  np.sum(m2.positions-reverse.positions)>1e-9:
+            #        print( '--> ', name ) 
+            #    # frame[act].positions = reverse.positions
+            
+            # For scalars
+            for f in active_traj:
+                if global_scalars is None:
+                    global_scalars = f.positions.copy()
+                else:
+                    global_scalars = np.concatenate( (global_scalars, f.positions) , axis=0 ) 
+        pos_min = np.min(global_scalars, axis=0)   
+        pos_max = np.max(global_scalars, axis=0)   
+        global_scalars = {"x_min": pos_min[0], 
+                          "y_min": pos_min[1], 
+                          "z_min": pos_min[2], 
+                          "x_max": pos_max[0], 
+                          "y_max": pos_max[1], 
+                          "z_max": pos_max[2], 
+                          }
+        print('Scalar info:\n', f"Min of X, Y, Z: {' '.join(np.round(pos_min,2).astype(str))}", f"Max of X, Y, Z: {' '.join(np.round(pos_max,2).astype(str))}")
+        
+        self.active_trajectories = active_trajectories   # The final structures to ML for each trajectory
+        self.scalers = global_scalars
+
+        if output_data_path is not None:
+            print( "Data write to files" )
+            os.makedirs(output_data_path, exist_ok=True)
+            # For data
+            for output_name, traj in zip(self.file_names, active_trajectories):
+                output_name = os.path.join( output_data_path, os.path.basename(output_name) )
+                write( output_name, traj) 
+                
+    def generate_active_double_ends(self, input_reac, input_prod): # Same as generate_active_traj, but apply to only one traj
+        active, center, R, t = self.compute_active_info(input_reac, input_prod, cutoff=3.0, move_thr=0.2)
+        active_traj = self.apply_relative_vectors([input_reac, input_prod], active, center) 
+        active_traj = [ self.apply_R_and_t(f, R, t) for f in active_traj ]  # Final reac and prod
+        return active_traj[0], active_traj[1], active, center, R, t  # Preprocessed reac and prod is ready
+    
+    '''
+     _____________________________________________________________________________________________
+    | Preprocessing data is done up to here. Below are customized structure -> feature conversion |
+    |_____________________ generation represetations for ML ______________________________________|
+    '''       
+    # 0.1 Fix size by padding or truncating data from ASE atoms frame
+    def pad_or_truncate(self, input_frame):
+        pos = input_frame.get_positions()
+        atomic_nums = np.array(input_frame.numbers, dtype=int)
+        length = len(atomic_nums)
+        if length < self.max_feature_dim: # Need padding zeros
+            pad = self.max_feature_dim - length
+            pos = np.pad(pos, ((0, pad), (0, 0)), constant_values=0.0)
+            atomic_nums = np.pad(atomic_nums, (0, pad), constant_values=0)
+            mask = np.arange(self.max_feature_dim) < length # Mask for real data
+        elif length > self.max_feature_dim: # Need truncate. Truncate the first items since they are least-displaced in the order
+            pos = pos[-self.max_feature_dim:]
+            atomic_nums = atomic_nums[-self.max_feature_dim:]
+            mask = np.ones(self.max_feature_dim, dtype=bool)
+        else:
+            mask = np.ones(self.max_feature_dim, dtype=bool)
+        return pos, atomic_nums, mask
+    
+    # 1.1 atom to graph
+    def atoms_to_graph(self, reac, prod, ts=None, cutoff=5):
+        pos1, Z, mask = self.pad_or_truncate(reac)
+        pos2, _, _    = self.pad_or_truncate(prod)
+        # ---- node features ----
+        cent = (pos1 + pos2) / 2
+        dist = np.linalg.norm(pos1 - pos2, axis=1)
+        x = [ Z[:, None], cent, pos1-pos2, dist[:, None] ] # Each item has a shape of (Feature_size, X); X total length =1+3+3+1=8
+        
+        # ---- graph edges: fully connected ≤ cutoff ----
+        pos = torch.tensor(pos1, dtype=torch.float)
+        pdist1 = torch.cdist(pos[None], pos[None], p=2).squeeze(0)
+        edge_mask1 = pdist1 <= cutoff
+        
+        pos = torch.tensor(pos2, dtype=torch.float)
+        pdist2 = torch.cdist(pos[None], pos[None], p=2).squeeze(0)
+        edge_mask2 = pdist2 <= cutoff
+
+        # Always compute the short range coordination number for node feature 
+        cn1 = torch.sum(pdist1<=2.2, dim=1, keepdim=True)
+        cn2 = torch.sum(pdist2<=2.2, dim=1, keepdim=True)
+        x += [ cn1, cn2 ] # total length = 8+2 = 10
+        
+        edge_mask = torch.logical_or(edge_mask1,edge_mask2) 
+        edge_index = dense_to_sparse(edge_mask)[0]    # output dim should be (2,E)  
+        
+        edge_attr1 = pdist1[edge_mask].unsqueeze(-1)    # output dim should be (E,1)
+        edge_attr2 = pdist2[edge_mask].unsqueeze(-1)    # output dim should be (E,1)
+        
+        bond_break = (pdist1 < 1.8) & (pdist2 > 2.2)   # breaking
+        bond_form  = (pdist1 > 2.2) & (pdist2 < 1.8)   # forming
+        BO_ij = (bond_break | bond_form).float() # reacting bond flag
+        edge_attr3 = BO_ij[edge_mask].unsqueeze(-1)    # output dim should be (E,1)
+        
+        pdist = pdist2 - pdist1 
+        edge_attr4 = pdist[edge_mask].unsqueeze(-1)    # output dim should be (E,1)
+        
+        # ---- build batch vector (every node in this sample = 0) ----
+        n_real = int(mask.sum())                              # number of real atoms       
+        batch = torch.zeros(n_real, dtype=torch.long)         # all nodes belong to graph 0
+        # pad batch to Nmax so to_dense_batch works
+        batch = F.pad(batch, (0, len(mask) - n_real), value=0)
+
+        if ts is not None:
+            tgt, _, _    = self.pad_or_truncate(ts)
+            tgt = tgt - cent  # delta-learning
+            
+        x = np.concatenate(x, axis=1)  # size 10
+        edge_attr = torch.cat([edge_attr1, edge_attr2, edge_attr3, edge_attr4], dim=1)   # (E,2) 
+        
+        data = Data(x=torch.tensor(x, dtype=torch.float),
+                    edge_index=edge_index,
+                    edge_attr=edge_attr,
+                    y=torch.tensor(tgt, dtype=torch.float) if ts is not None else None,
+                    mask=torch.tensor(mask, dtype=torch.bool),
+                    batch=batch)
+        return  data
+        
+    # 1.2 atom to image
+    def atoms_to_image(self, reac, prod, ts=None, cutoff=5):
+        pos1, Z, mask = self.pad_or_truncate(reac)
+        pos2, _, _    = self.pad_or_truncate(prod)
+        cent = (pos1 + pos2) / 2
+        n_real = int(mask.sum())                              # number of real atoms 
+        # The distance vectors
+        pos = torch.tensor(pos1, dtype=torch.float)
+        pdist = torch.cdist(pos[None], pos[None], p=2).squeeze(0)
+        dist_mask = pdist <= cutoff
+       # weight  = np.exp(-dist_2d**2 / (2 * sigma**2))  # Gaussian weight
+        if ts is not None:
+            tgt, _, _    = self.pad_or_truncate(ts)
+            tgt = tgt - cent  # delta-learning
+    
+    
+    # 2.1 Generate dataset
+    def generate_dataset_representation(self, method=1, cutoff=5):
+        trajectory_features = []
+        for traj in self.active_trajectories:
+            # atoms to feature
+            if method==1:
+                feature = self.atoms_to_graph( traj[0], traj[2], traj[1], cutoff=cutoff ) 
+            else:
+                raise ValueError('Method setting not supported')
+            trajectory_features.append( feature )
+        self.trajectory_features = trajectory_features
+            
+    def generate_single_representation(self, input_reac, input_prod, cutoff=5): # They are preprocessed
+        # atoms to feature
+        feature = self.atoms_to_graph( input_reac, input_prod, None, cutoff=cutoff ) 
+        feature.batch = torch.zeros(len(feature.x), dtype=torch.long)   # single graph
+        return feature
+            
+           
+'''
+    # ---------- molecule to rgbA ----------
+    def atoms_to_rgbA(self, mol: Atoms, scalers: dict) -> np.ndarray:
+        """
+        Convert atoms to rgbA
+        Parameters
+            mol     : ASE Atoms  (already filtered / ordered)
+            scalers : dict  {x_min, x_max, y_min, y_max, z_min, z_max, Z_min, Z_max}
+        Returns
+            rgbA : ndarray (max_feature_dim, 4)  [R, G, B, A]  (padded with 0 / -1)
+        """
+        n, pos, Z = len(mol), mol.positions, mol.numbers.astype(float)
+
+        r = (pos[:, 0] - scalers["x_min"]) / (scalers["x_max"] - scalers["x_min"] + 1e-12)
+        g = (pos[:, 1] - scalers["y_min"]) / (scalers["y_max"] - scalers["y_min"] + 1e-12)
+        b = (pos[:, 2] - scalers["z_min"]) / (scalers["z_max"] - scalers["z_min"] + 1e-12)
+        a = (Z - scalers["Z_min"]) / (scalers["Z_max"] - scalers["Z_min"] + 1e-12)
+
+        # Pad to fixed length
+        pad = self.max_feature_dim - n
+        rgb = [np.pad(vec, (0, pad), constant_values=0.) for vec in (r, g, b)]
+        a   = np.pad(a, (0, pad), constant_values=-1.)
+        return np.stack([*rgb, a], axis=-1)   # (max_feature_dim, 4) 
+        
+'''
+'''
+    # ---------- convert to features ----------
+    def generate_representation(self,
+                           trajectories: list[tuple[Atoms, Atoms, Atoms]],
+                           files: list[pathlib.Path],
+                           manipulation_list: list[list],
+                           active_lists: list[np.ndarray],
+                           out_dir: str) -> list[dict]:    
+
+        if output_data_path is not None:           
+            # For scalar
+            out_dir = os.path.join(output_data_path,"scalers.json")
+            with open(out_dir, 'w') as json_file:
+                json.dump(self.scalers, json_file, indent=4)
+                print("Write scalers → ", out_dir)
+'''
+'''
+    # ---------- rgbA to molecule ----------
+    def rgbA_to_mol(self, vector: np.ndarray, scalers: dict) -> Atoms:
+        """
+        Reverse of atoms_to_rgbA:  (max_feature_dim, 4)  →  ASE Atoms
+        Only entries with α ≥ 0 are considered real atoms.
+        Parameters
+            vector : ndarray (max_feature_dim, 4)  [R, G, B, A]
+            scalers : dict  {x_min, x_max, y_min, y_max, z_min, z_max, Z_min, Z_max}
+        Returns
+            ASE Atoms (already filtered / ordered, same frame as input to atoms_to_rgbA)
+        """
+        rgbA = vector.reshape(self.max_feature_dim, 4)
+        mask = rgbA[:, 3] >= 0.0                    # real atoms
+        r, g, b, a = rgbA[mask].T
+
+        a  = np.clip(a, 0.0, 1.0)
+        x  = r * (scalers["x_max"] - scalers["x_min"]) + scalers["x_min"]
+        y  = g * (scalers["y_max"] - scalers["y_min"]) + scalers["y_min"]
+        z  = b * (scalers["z_max"] - scalers["z_min"]) + scalers["z_min"]
+        Z  = a * (scalers["Z_max"] - scalers["Z_min"]) + scalers["Z_min"]
+        Z  = np.rint(Z).astype(int)
+        Z  = np.clip(Z, 1, 118)
+        return Atoms(numbers=Z, positions=np.c_[x, y, z])
+
+
+
+    # ---------- convert to features ----------
+    def sfeature_generation(self,
+                           trajectories: list[tuple[Atoms, Atoms, Atoms]],
+                           files: list[pathlib.Path],
+                           manipulation_list: list[list],
+                           active_lists: list[np.ndarray],
+                           out_dir: str) -> list[dict]:
+        """
+        Convert every trajectory → one (3, max_feature_dim, 4) file.
+        Uses **pre-computed** active lists, R,t, and ordering.
+        Parameters
+            trajectories      : [(react, TS, prod), ...]  from trajectory_loading
+            files             : pathlib paths (same order)
+            manipulation_list : [[R, t, order, inv_order], ...]  from parameter_generation
+            active_lists      : [active_idx_array, ...]            from parameter_generation
+            out_dir           : output folder
+        Returns
+            index : list[dict]  metadata per trajectory
+        """
+        print('Starting feature generation')
+        os.makedirs(out_dir, exist_ok=True)
+        index_detail = []
+        extracted_trajectories = []
+        
+        for traj, f, manip, active in zip(trajectories, files, manipulation_list, active_lists):
+            R, t, order, inv_order = manip
+            
+            # apply **same** R,t + **same** x-order to all three frames, using only active atoms
+            features, traj2 = [], []
+            for n, mol in enumerate(traj):  # react, ts, prod            
+                mol = self.apply_R_and_t(mol[active] , R, t)
+                mol = mol[order] 
+                traj2.append( mol )
+                # build rgbA
+                feature = self.atoms_to_rgbA(mol, self.scalers)
+                features.append( feature )
+
+                # Not used here, but just for future information: to revert
+                # mol = self.rgbA_to_mol(feature, self.scalers)   # goes back to mol before rgb generation
+                # mol = self.restore_original(mol, R, t, inv_order )   # goes back to mol[active]
+                # from index_detail: 'trajectory_name' -> xyz frame (e.g. mol2 = reactant.xyz). Then
+                # mol2[active].positions = mol.get_positions() gives mol2 as the new structure
+            extracted_trajectories.append( traj2 )
+            
+            # build one final for the trajectory containing 3 frames
+            triple = np.stack(features, axis=0)  # (3, max_feature_dim, 4)
+            
+            # Save data
+            output_name = f"rgbA_{pathlib.Path(f).stem}.npy"
+            np.save( pathlib.Path(out_dir)/output_name, triple)
+            
+            record = {"trajectory_name": str(f), "data_name": output_name,
+                      "rot_matrix": R.tolist(), "translation": t.tolist(),
+                      "inv_order": inv_order.tolist(), "active_list": active.tolist()}
+            index_detail.append(record)
+            
+        output_name = pathlib.Path(out_dir)/"data_detail.json"
+        with open(output_name, 'w') as json_file:
+            json.dump(index_detail, json_file, indent=4)            
+            print("feature detail of dataset→", output_name)
+        print('Finish feature generation')
+        return index_detail, extracted_trajectorie's
+'''
