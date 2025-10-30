@@ -29,14 +29,19 @@ os.environ['KMP_DUPLICATE_LIB_OK'] = 'True'
 |_____________________________________________|
 """
 parser = argparse.ArgumentParser()
-parser.add_argument('--feature', type=int, default=36, help='max feature size')
+parser.add_argument('--feature', type=int, default=64, help='max feature size')
 parser.add_argument('--hidden',  type=int, default=8, help='hidden layer size')
 parser.add_argument('--nlayer',  type=int, default=3,  help='Num of layers')
+parser.add_argument('--cutoff_active', type=float, default=5.0,  help='cutoff for active atoms')
+parser.add_argument('--cutoff_graph',  type=float, default=3.0,  help='cutoff for graph neighbor')
+
 args = parser.parse_args()
 
 feature_size = args.feature
 hidden_layer_size = args.hidden
 n_layer = args.nlayer
+cutoff_active = args.cutoff_active
+cutoff_graph = args.cutoff_graph
 
 print( args )
 
@@ -63,7 +68,7 @@ input_xyz3 = sorted([ os.path.join(input_structure_path3,f) for f in os.listdir(
 input_xyz , name_tag = input_xyz1 , 'trans1x'
 #input_xyz , name_tag = input_xyz3 , 'oc20neb'
 #input_xyz , name_tag = [input_xyz1, input_xyz3] , 'bothset'
-#input_xyz = input_xyz[:500]
+#input_xyz = input_xyz[:200]
 
 # ---------------- Feature part ---------------
 output_data_path = '../Saved_feature-'+name_tag+'.pkl'
@@ -72,22 +77,20 @@ output_data_path = '../Saved_feature-'+name_tag+'.pkl'
 # Initialize feature from scratch and save/update feature instance
 if not os.path.exists(output_data_path):
     print('Initializing feature process...')
-    struct_feat = Structure_feature(max_feature_dim=feature_size)  
-
-    struct_feat.load_trajectories(input_xyz)
-    struct_feat.compute_feature_lists(cutoff=5.0, move_thr=0.2)
-    struct_feat.generate_active_traj(output_data_path=None)
-    struct_feat.generate_dataset_representation(cutoff=5.0)
- 
+    struct_feat = Structure_feature(max_feature_dim=feature_size, 
+                                    cutoff_active_atoms=cutoff_active, cutoff_graph_neighbor=cutoff_graph)
+    struct_feat.load_trajectories(input_xyz)        # load traj
+    struct_feat.compute_feature_lists(move_thr=0.2) # compute manipulation info
+    struct_feat.generate_active_traj(output_data_path=None)  # generate represetative traj (active traj)
+    struct_feat.generate_dataset_representation(if_rp_swap_included=True)   # generate representation (e.g. graph)
+    # Write to file for re-use
     with open(output_data_path, "wb") as f1:
         pickle.dump(struct_feat, f1)
-
 else:    
     # Or load feature 
     print('Laoding feature process...')
     with open(output_data_path, "rb") as f1:
-        struct_feat = pickle.load(f1)   
-
+        struct_feat = pickle.load(f1)  
 #exit()
 
 """
@@ -96,24 +99,24 @@ else:
 |_____________________________________________|
 """
 # ---------------- ML part, global parameter---------------
-#hp = {"node_in": 17, "hidden": hidden_layer_size, "edge_in": 4, "n_layer": n_layer, "max_feature_dim": feature_size}
 hp = {"hidden": hidden_layer_size, "n_layer": n_layer, "max_feature_dim": feature_size}
-lr_start = 1e-4
-batch_size = 10
-max_epochs = 100
+lr_start = 1e-3
+batch_size = 128
+max_epochs = 500
 
 model_pt_header = f"best_egnn-{name_tag}"
-current_model_pt, model_pt = determine_model_name(model_pt_header)
+current_model_pt, model_pt = determine_model_name(model_pt_header, ignore_existing=False)
 
 # ======= A single fit =======
 # Split data
 input_data = struct_feat.trajectory_features
+print('Total data size: ', len(input_data) )
 data_splits = split_data(input_data, test_size=0.2, val_size=0.2, seed=42, input_format=input_xyz)
 
-train_loader = DataLoader(data_splits['train_data'], batch_size=batch_size, shuffle=True, drop_last=True)
+train_loader = DataLoader(data_splits['train_data'], batch_size=batch_size, shuffle=True)#, drop_last=True)
 val_loader   = DataLoader(data_splits['val_data'],   batch_size=batch_size, shuffle=True)
 test_loader  = DataLoader(data_splits['test_data'],  batch_size=batch_size, shuffle=True)
-#exit()
+
 # Build the model from scratch or previous checkpoint
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 if current_model_pt is None:
@@ -124,7 +127,7 @@ if current_model_pt is None:
     model = EGNN(**hp).to(device)
     opt   = torch.optim.AdamW(model.parameters(), lr=lr_start, weight_decay=1e-4) # Consider weight decay (L2 regularization)
     sched = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, patience=20, factor=0.5)
-else: #  Restart training 
+else:  # Restart training 
     print(f"Reload ML model from {current_model_pt}...")
     ckpt = torch.load(current_model_pt, map_location=device)
     model = EGNN(**ckpt["hp"]).to(device)
@@ -156,11 +159,11 @@ patience = 0 # early stop counter
 for epoch in range(start_epoch, max_epochs + 1):
     tr_loss_mae, tr_loss_rmse = train_epoch(model, train_loader, opt, device)
     vl_loss_mae, vl_loss_rmse = validate(model, val_loader, device)                        
-    sched.step(vl_loss_mae)
+    sched.step(vl_loss_rmse)
     print(f"epoch {epoch:03d} | train MAE {tr_loss_mae:.5f} Å | val MAE {vl_loss_mae:.5f} Å | train RMSE {tr_loss_rmse:.5f} Å | val RMSE {vl_loss_rmse:.5f} Å")
     performance_track.append( [epoch, tr_loss_mae, vl_loss_mae, tr_loss_rmse, vl_loss_rmse] )
-    if tr_loss_mae < best:
-        best = tr_loss_mae
+    if vl_loss_rmse < best:
+        best = vl_loss_rmse
         torch.save(model.state_dict(), model_pt)
         torch.save( {"epoch": epoch, "optimizer_state": opt.state_dict(), "scheduler_state": sched.state_dict(),
                      "best_loss": best, "hp": hp, "model_state": model.state_dict() }, model_pt)
@@ -170,7 +173,7 @@ for epoch in range(start_epoch, max_epochs + 1):
         if patience>30:
             print('Early stop due to no improvement')
             break    
-print("Best val MAE (Å):", best)
+print("Best val MAE/RMSE (Å):", best)
 
 # ---------- test ----------
 #model.load_state_dict(torch.load(model_pt))

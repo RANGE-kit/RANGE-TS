@@ -9,6 +9,7 @@ from model_EGNN import EGNN, split_data ##, train_epoch, validate
 
 from ase.io import read, write
 from ase.db import connect
+import pickle
 
 import argparse
 
@@ -28,26 +29,29 @@ os.environ['KMP_DUPLICATE_LIB_OK'] = 'True'
 |_____________________________________________|
 """
 parser = argparse.ArgumentParser()
-parser.add_argument('--feature', type=int, help='max feature size')
-parser.add_argument('--cut_atoms', type=float, help='cutoff for active atoms')
-parser.add_argument('--cut_graph', type=float, help='cutoff for graph neighbor')
+parser.add_argument('--feature', type=int, default=64, help='max feature size')
+parser.add_argument('--cutoff_active', type=float, default=5.0,  help='cutoff for active atoms')
+parser.add_argument('--cutoff_graph',  type=float, default=3.0,  help='cutoff for graph neighbor')
 parser.add_argument('--model',   type=str, help='model path', default='best.pt')
 args = parser.parse_args()
 print( args )
 
-cutoff_atoms = args.cut_atoms
-cutoff_graph = args.cut_graph
+feature_size = args.feature
+current_model_pt = 'best_egnn-trans1x-001.pt' # args.model
+cutoff_active = args.cutoff_active
+cutoff_graph = args.cutoff_graph
+
 """
  ______________________________________________
 |-- driver for model/data setting --------|
 |_____________________________________________|
 """
+
 # Initialize the feature generation module
-feature_size = args.feature
-struct_feat = Structure_feature(max_feature_dim=feature_size)  # initialize
+struct_feat = Structure_feature(max_feature_dim=feature_size, 
+                                cutoff_active_atoms=cutoff_active, cutoff_graph_neighbor=cutoff_graph )
 
 # Load trained model
-current_model_pt = args.model
 if os.path.exists(current_model_pt): # The exact path to model
     pass
 else:
@@ -55,8 +59,8 @@ else:
     if len(current_model_pt)==1:
         current_model_pt = current_model_pt[0]
     else:
-        raise ValueError('Model path is invalid')
-
+        raise ValueError(f'Model path {current_model_pt} is invalid')
+        
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 print(f"Read ML model from {current_model_pt}...")
 ckpt = torch.load(current_model_pt, map_location=device)
@@ -75,9 +79,11 @@ for name, param in model.named_parameters():
 print(f"Total num of parameters: {total_num_para}")
 log_file.append( "Total num of parameters: {total_num_para} \n" )
 
-
-# Load data to-be-predicted
-structure_path = '../../../Converted_dataset/'
+"""
+ Load data 
+"""
+# -- load current data from file --
+structure_path = '../Converted_dataset/'
 input_structure_path1 = structure_path + 'transition1x_TS/'
 input_structure_path3 = structure_path + 'oc20neb_TS_IndexCheckedForTS/'
 input_xyz1 = sorted([ os.path.join(input_structure_path1,f) for f in os.listdir(input_structure_path1) if '.xyz' in f ])
@@ -86,31 +92,30 @@ input_xyz3 = sorted([ os.path.join(input_structure_path3,f) for f in os.listdir(
 #input_xyz , name_tag = input_xyz1 , 'trans1x'
 input_xyz , name_tag = input_xyz3 , 'oc20neb'
 #input_xyz , name_tag = [input_xyz1, input_xyz3] , 'bothset'
-#input_xyz = input_xyz[:1000]
+input_xyz = input_xyz[:10]
 
-# (If needed) Recover the data split used to train/test/validate the model
 if isinstance(input_xyz[0], list):
     input_data = []
     for inp in input_xyz:
         input_data += inp
 else:
     input_data = input_xyz
-data_splits = split_data(input_data, test_size=0.2, val_size=0.2, seed=42, input_format=input_xyz)
+data_splits = split_data(input_data, test_size=0.2, val_size=0.2, seed=42, input_format=input_xyz)  # contains file name
 
 """
  ______________________________________________
 |-- driver for prediction  --------|
 |_____________________________________________|
 """
-def predict_ts(input_reac, input_prod, Struct_feature_class, cutoff_active_atoms, cutoff_graph_ngb, device, input_ts_true=None ):
+def predict_ts(input_reac, input_prod, Struct_feature_class, model_trained, device, input_ts_true=None ):
     # Data preparation
-    active_reac, active_prod, active, center, R, t = Struct_feature_class.generate_active_double_ends(input_reac,input_prod, cutoff_active_atoms) # preprocess
-    data = Struct_feature_class.generate_single_representation(active_reac, active_prod, cutoff_graph_ngb) # to graph feature
+    active_reac, active_prod, active, center, R, t = Struct_feature_class.generate_active_double_ends(input_reac,input_prod) # preprocess
+    data = Struct_feature_class.generate_single_representation(active_reac, active_prod) # to graph feature
     n_real = int(data.mask.sum())     # remove padding → (n_real, 3)
     # The forward pass of ML
     with torch.no_grad():
         d = data.to(device)
-        pred_coord_dense, _ = model(d)       # (1, feature_size, 3)
+        pred_coord_dense, _ , pred_ener = model_trained(d)       # (1, feature_size, 3)
         pred_pos = pred_coord_dense[0, :n_real].cpu().numpy()        # The read atoms in the output (delta to active reac/prod center)
     # Make the TS structure
     active_ts = active_reac.copy()
@@ -129,25 +134,20 @@ def predict_ts(input_reac, input_prod, Struct_feature_class, cutoff_active_atoms
         active_traj_true = None
     return ts_pred , active, [active_ts, active_traj_true[1]] # the final TS, and the active list of atoms, and the comparison of pred/true active TS
 
+
 # Now predict the input structures
 output_db_header = f"output_{name_tag}_"
 for typ in [ 'train_data', 'val_data', 'test_data' ]:
     data = data_splits[typ]
-    output_db = output_db_header + typ + '.db'
     output_log = output_db_header + typ + '.log'
-
-    if os.path.exists(output_db):
-        os.remove(output_db)
-    db = connect(output_db)
-
+    output_traj = [ [],[],[],[] ] # Save r, p , ts-true and ts-pred to files
+    
     total_mae, total_rmse, total_dmae = [],[],[]
     for n, f in enumerate(data):
+        if n%500:
+            print('-->',n)
         reac, ts_true, prod = read(str(f), index=":")
-        # a prediction without known truth
-        #ts_pred, active_atoms_index, _  = predict_ts(reac, prod, struct_feat, cutoff_atoms, cutoff_graph, device )
-        #ts, ts_ref = ts_pred[active_atoms_index], ts_true[active_atoms_index]  # if we consider the error in active atoms
-        # or a comparison of prediction with known truth
-        ts_pred, active_atoms_index, compare_TS  = predict_ts(reac, prod, struct_feat, cutoff_atoms, cutoff_graph, device, ts_true)
+        ts_pred, active_atoms_index, compare_TS  = predict_ts(reac, prod, struct_feat, model, device, ts_true)
         ts, ts_ref = compare_TS[0], compare_TS[1]  # if we consider the error in active atoms 
 
         error_mae  = np.mean( np.abs(ts.positions - ts_ref.positions) ) 
@@ -165,14 +165,19 @@ for typ in [ 'train_data', 'val_data', 'test_data' ]:
         #write( f'test-{n}.xyz', [ts,ts_ref] )
         ts_true.wrap()
         ts_pred.wrap()
-        db.write(ts_pred,  data={'index':n, 'name':f, 'type':'Predicted'})
-        db.write(ts_true,  data={'index':n, 'name':f, 'type':'True'})
+        
+        # record structures
+        output_traj[0].append(ts_true)
+        output_traj[1].append(ts_pred)
+
+    write( output_db_header+typ+'_ts-true.xyz',  output_traj[0])
+    write( output_db_header+typ+'_ts-pred.xyz',  output_traj[1])
 
     with open(output_log, 'w') as f1:
         for n in range( len(data) ):
             line = f"{n},{total_mae[n]},{total_rmse[n]},{total_dmae[n]}"+"\n"
             f1.write( line )
- 
+        
     print(f"=== Summary of {typ} ===")
     # Comput: Standard Error of the Mean (SEM)
     mae_avg  = np.mean(total_mae)
@@ -198,3 +203,28 @@ with open('Model_info.log','w') as f1:
     for line in log_file:
         f1.write( line )
 
+"""
+
+    
+    output_dbs = [0,0,0,0]
+    for n, f in enumerate(['_r','_p','_ts-true','_ts-pred']):
+        output_db = output_db_header + typ + f + '.db'
+        if os.path.exists(output_db):
+            os.remove(output_db)
+        output_dbs[n] = connect(output_db)
+        
+        db.write(ts_pred,  data={'index':n, 'name':f, 'type':'Predicted'})
+        db.write(ts_true,  data={'index':n, 'name':f, 'type':'True'})
+        
+# -- Or load the pkl feature --
+feature_path = '../Saved_feature-'+name_tag+'.pkl'
+with open(feature_path, "rb") as f1:
+    struct_feat = pickle.load(f1) 
+input_data = struct_feat.trajectory_features
+data_splits = split_data(input_data, test_size=0.2, val_size=0.2, seed=42, input_format=input_xyz) # contains feature alright
+train_loader = DataLoader(data_splits['train_data'], batch_size=batch_size, shuffle=True)#, drop_last=True)
+val_loader   = DataLoader(data_splits['val_data'],   batch_size=batch_size, shuffle=True)
+test_loader  = DataLoader(data_splits['test_data'],  batch_size=batch_size, shuffle=True)
+
+
+"""

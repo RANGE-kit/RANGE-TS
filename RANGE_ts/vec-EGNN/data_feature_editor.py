@@ -4,9 +4,6 @@ Created on Thu Sep 18 19:01:39 2025
 
 @author: d2j
 
-Light-weight dataset builder with all helpers wrapped in class StructureManipulation
-Trajectory → one (3, M, 4) rgbA file per molecule; active-atom Kabsch; ASE-only rotation;
-keeps inverse data (R, t, inv_order) for perfect reconstruction.
 """
 
 import json, numpy as np, pathlib, os
@@ -24,11 +21,13 @@ from torch_geometric.data import Data
 
 
 class Structure_feature:
-    """Encapsulates alignment, ordering, rgbA conversion and inverse operations."""
+    """Encapsulates alignment, ordering, conversion and inverse operations."""
 
-    def __init__(self, max_feature_dim: int = 100, scalers=None):
+    def __init__(self, max_feature_dim: int = 100, scalers=None, cutoff_active_atoms=5.0, cutoff_graph_neighbor=5.0):
         self.max_feature_dim = max_feature_dim # corresponds to max num of active atoms. 100-->10*10 possible
         self.scalers = scalers
+        self.cutoff_active_atoms = cutoff_active_atoms
+        self.cutoff_graph_neighbor = cutoff_graph_neighbor
         
     # ---------- load trajectories from a list of files ----------
     def load_trajectories(self, file_list):
@@ -41,6 +40,7 @@ class Structure_feature:
         """
         print('Start loading trajectories')
         trajectories, file_names = [], []
+        #energies = []
         
         if isinstance(file_list[0], list):  # if input is a list of data_list
             for f_list in file_list:
@@ -64,7 +64,7 @@ class Structure_feature:
         self.file_names = file_names        # The name of trajectories from file ( full path )
 
     # ---------- For a 3-frame trajectory, find active atoms that changes from reactant to product, and their neighbors ----------
-    def compute_active_info(self, react: Atoms, prod: Atoms, cutoff: float = 3.0, move_thr: float = 0.2):
+    def compute_active_info(self, react: Atoms, prod: Atoms, move_thr: float = 0.2):
         """
         Need to know, given react and prod, what are 
         (1) active: active atoms with certain order
@@ -74,14 +74,14 @@ class Structure_feature:
         (1) The R and t to rotate structures, and translate 
         """
         # See what atoms moved
-        disp, _ = find_mic(prod.positions - react.positions, react.cell)   # displacement vector with MIC consideration.
-        disp_length = np.linalg.norm(disp, axis=1)  # The distance
-        moved = disp_length > move_thr
+        disp, _ = find_mic(prod.positions - react.positions, react.cell)   # displacement vector with MIC consideration. 
+        disp_length = np.linalg.norm(disp, axis=1)  # The displacement distance. 
+        moved = disp_length > move_thr 
 
         # Find what atoms are considered (active)
         active = moved.copy() # True for active atoms
         for at in [react, prod]: # Consider both reac and prod
-            nl = NeighborList([cutoff / 2.] * len(at), self_interaction=False, bothways=True)
+            nl = NeighborList([self.cutoff_active_atoms / 2.] * len(at), self_interaction=False, bothways=True)
             nl.update(at)
             for i in np.where(moved)[0]:
                 indices, _ = nl.get_neighbors(i)
@@ -128,20 +128,20 @@ class Structure_feature:
         t = - (common_center @ R.T)           # This will move center to origin (R*r+t)
         
         if len(active) > self.max_feature_dim :
-            active = active[-self.max_feature_dim:]
+            active = active[-self.max_feature_dim:]  # Consider atoms with the "biggest changes"
         return active, common_center, R, t
       
-    # ---------- build transformation parameters ----------
-    def compute_feature_lists(self, cutoff=3.0, move_thr=0.2):
+    # ---------- build transformation parameters for trajectories ----------
+    def compute_feature_lists(self, move_thr=0.2):
         active_list, rotation_list, center_list, translation_list = [], [], [], []
         for reac, _, prod in self.trajectories:
-            active, center, R, t = self.compute_active_info(reac, prod, cutoff, move_thr)
+            active, center, R, t = self.compute_active_info(reac, prod, move_thr)
             active_list.append( active )
             center_list.append( center )
             rotation_list.append(R)
             translation_list.append(t)
             if len(active) > self.max_feature_dim:
-                raise ValueError(f'The length of an active list {len(active_list)} is larger than max feature dim') 
+                raise ValueError(f'The length of an active list {len(active_list)} is larger than max feature dim. This should not happen') 
             #print( active )
         print("Active list and Rotation/Translation info has been generated")
         self.active_list = active_list              # The active list for each trajectory
@@ -172,6 +172,7 @@ class Structure_feature:
         return  new
     
     def apply_relative_vectors(self, frames, act, center):
+        # To make sure PBC systems have continous atom movement
         frames = [ self.apply_relative_vectors_for_frame(f[act], center) for f in frames ] 
         cell = frames[0].cell
         pbc = frames[0].pbc 
@@ -235,8 +236,9 @@ class Structure_feature:
                 output_name = os.path.join( output_data_path, os.path.basename(output_name) )
                 write( output_name, traj) 
                 
-    def generate_active_double_ends(self, input_reac, input_prod): # Same as generate_active_traj, but apply to only one traj
-        active, center, R, t = self.compute_active_info(input_reac, input_prod, cutoff=3.0, move_thr=0.2)
+    # ---------- Same as generate_active_traj, but apply to only one traj ----------
+    def generate_active_double_ends(self, input_reac, input_prod): 
+        active, center, R, t = self.compute_active_info(input_reac, input_prod, move_thr=0.2)
         active_traj = self.apply_relative_vectors([input_reac, input_prod], active, center) 
         active_traj = [ self.apply_R_and_t(f, R, t) for f in active_traj ]  # Final reac and prod
         return active_traj[0], active_traj[1], active, center, R, t  # Preprocessed reac and prod is ready
@@ -265,22 +267,22 @@ class Structure_feature:
         return pos, atomic_nums, mask
     
     # 1.1 atom to graph
-    def atoms_to_graph(self, reac, prod, ts=None, cutoff=5):
+    def atoms_to_graph(self, reac, prod, ts=None):
         pos1, Z, mask = self.pad_or_truncate(reac)
         pos2, _, _    = self.pad_or_truncate(prod)
         # ---- node features ----
         cent = (pos1 + pos2) / 2
         dist = np.linalg.norm(pos1 - pos2, axis=1)
-        x = [ Z[:, None], cent, pos1-pos2, dist[:, None] ] # Each item has a shape of (Feature_size, X); X total length =1+3+3+1=8
+        x = [ Z[:, None], cent, dist[:, None], pos1-pos2 ] # Each item has a shape of (Feature_size, X); X total length =1+3+3+1=8
         
         # ---- graph edges: fully connected ≤ cutoff ----
         pos = torch.tensor(pos1, dtype=torch.float)
         pdist1 = torch.cdist(pos[None], pos[None], p=2).squeeze(0)
-        edge_mask1 = pdist1 <= cutoff
+        edge_mask1 = pdist1 <= self.cutoff_graph_neighbor
         
         pos = torch.tensor(pos2, dtype=torch.float)
         pdist2 = torch.cdist(pos[None], pos[None], p=2).squeeze(0)
-        edge_mask2 = pdist2 <= cutoff
+        edge_mask2 = pdist2 <= self.cutoff_graph_neighbor
 
         # Always compute the short range coordination number for node feature 
         cn1 = torch.sum(pdist1<=2.2, dim=1, keepdim=True)
@@ -293,9 +295,9 @@ class Structure_feature:
         edge_attr1 = pdist1[edge_mask].unsqueeze(-1)    # output dim should be (E,1)
         edge_attr2 = pdist2[edge_mask].unsqueeze(-1)    # output dim should be (E,1)
         
-        bond_break = (pdist1 < 1.8) & (pdist2 > 2.2)   # breaking
-        bond_form  = (pdist1 > 2.2) & (pdist2 < 1.8)   # forming
-        BO_ij = (bond_break | bond_form).float() # reacting bond flag
+        bond_break = (pdist1 < 1.8) & (pdist2 > 2.2)   # breaking 
+        bond_form  = (pdist1 > 2.2) & (pdist2 < 1.8)   # forming 
+        BO_ij = (bond_break | bond_form).float()       # reacting bond flag 
         edge_attr3 = BO_ij[edge_mask].unsqueeze(-1)    # output dim should be (E,1)
         
         pdist = pdist2 - pdist1 
@@ -307,21 +309,26 @@ class Structure_feature:
         # pad batch to Nmax so to_dense_batch works
         batch = F.pad(batch, (0, len(mask) - n_real), value=0)
 
+        # For prediction, this is ignored. For training, this gets the target
         if ts is not None:
             tgt, _, _    = self.pad_or_truncate(ts)
-            tgt = tgt - cent  # delta-learning
+            #tgt = tgt - cent  # like delta-learning. We implement this later.
             
         x = np.concatenate(x, axis=1)  # size 10
-        edge_attr = torch.cat([edge_attr1, edge_attr2, edge_attr3, edge_attr4], dim=1)   # (E,2) 
+        edge_attr = torch.cat([edge_attr1, edge_attr2, edge_attr3, edge_attr4], dim=1)   # (E,4) 
         
-        data = Data(x=torch.tensor(x, dtype=torch.float),
-                    edge_index=edge_index,
-                    edge_attr=edge_attr,
-                    y=torch.tensor(tgt, dtype=torch.float) if ts is not None else None,
-                    mask=torch.tensor(mask, dtype=torch.bool),
-                    batch=batch)
+        data = Data(x = torch.tensor(x, dtype=torch.float),
+                    edge_index = edge_index,
+                    edge_attr = edge_attr,
+                    y = torch.tensor(tgt, dtype=torch.float) if ts is not None else None,
+                    mask = torch.tensor(mask, dtype=torch.bool),
+                    batch = batch,
+                    x_ener = torch.tensor([0,0], dtype=torch.float),
+                    y_ener = torch.tensor(0, dtype=torch.float),
+                    )
         return  data
-        
+    
+    """    
     # 1.2 atom to image
     def atoms_to_image(self, reac, prod, ts=None, cutoff=5):
         pos1, Z, mask = self.pad_or_truncate(reac)
@@ -336,23 +343,27 @@ class Structure_feature:
         if ts is not None:
             tgt, _, _    = self.pad_or_truncate(ts)
             tgt = tgt - cent  # delta-learning
-    
+    """
     
     # 2.1 Generate dataset
-    def generate_dataset_representation(self, method=1, cutoff=5):
+    def generate_dataset_representation(self, method=1, if_rp_swap_included=True):
         trajectory_features = []
         for traj in self.active_trajectories:
             # atoms to feature
             if method==1:
-                feature = self.atoms_to_graph( traj[0], traj[2], traj[1], cutoff=cutoff ) 
+                feature = self.atoms_to_graph( traj[0], traj[2], traj[1] ) 
+                if if_rp_swap_included:
+                    feature2 = self.atoms_to_graph( traj[2], traj[0], traj[1] )
             else:
                 raise ValueError('Method setting not supported')
             trajectory_features.append( feature )
+            if if_rp_swap_included:
+                trajectory_features.append( feature2 )
         self.trajectory_features = trajectory_features
             
-    def generate_single_representation(self, input_reac, input_prod, cutoff=5): # They are preprocessed
+    def generate_single_representation(self, input_reac, input_prod): # They are preprocessed
         # atoms to feature
-        feature = self.atoms_to_graph( input_reac, input_prod, None, cutoff=cutoff ) 
+        feature = self.atoms_to_graph( input_reac, input_prod, None) 
         feature.batch = torch.zeros(len(feature.x), dtype=torch.long)   # single graph
         return feature
             

@@ -12,9 +12,9 @@ import torch
 import os
 
 
-def determine_model_name(model_pt_header):
+def determine_model_name(model_pt_header, ignore_existing=False):
     current_model = sorted([ f for f in os.listdir('./') if model_pt_header in f and '.pt' in f ])
-    if len(current_model)==0:
+    if len(current_model)==0 or ignore_existing:
         current_model = None
         next_model = model_pt_header+'-000.pt'
     else:
