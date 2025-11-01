@@ -4,8 +4,8 @@ Created on Mon Sep 22 09:57:00 2025
 
 @author: d2j
 """
-from data_feature_editor import Structure_feature
-from model_EGNN import EGNN, train_epoch, validate, split_data
+from RANGE_ts.data_feature_editor import Structure_feature
+from RANGE_ts.model_nn import EGNN, train_epoch, validate, split_data
 
 from utility import determine_model_name
 
@@ -111,7 +111,7 @@ current_model_pt, model_pt = determine_model_name(model_pt_header, ignore_existi
 # Split data
 input_data = struct_feat.trajectory_features
 print('Total data size: ', len(input_data) )
-data_splits = split_data(input_data, test_size=0.2, val_size=0.2, seed=42, input_format=input_xyz)
+data_splits = split_data(input_data, test_size=0.2, val_size=0.2, seed=42, input_format=input_xyz, swap_rp=True)
 
 train_loader = DataLoader(data_splits['train_data'], batch_size=batch_size, shuffle=True)#, drop_last=True)
 val_loader   = DataLoader(data_splits['val_data'],   batch_size=batch_size, shuffle=True)

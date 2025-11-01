@@ -4,8 +4,8 @@ Created on Mon Sep 22 09:57:00 2025
 
 @author: d2j
 """
-from data_feature_editor import Structure_feature
-from model_EGNN import EGNN, split_data ##, train_epoch, validate
+from RANGE_ts.data_feature_editor import Structure_feature
+from RANGE_ts.model_nn import EGNN, split_data ##, train_epoch, validate
 
 from ase.io import read, write
 from ase.db import connect
@@ -89,10 +89,10 @@ input_structure_path3 = structure_path + 'oc20neb_TS_IndexCheckedForTS/'
 input_xyz1 = sorted([ os.path.join(input_structure_path1,f) for f in os.listdir(input_structure_path1) if '.xyz' in f ])
 input_xyz3 = sorted([ os.path.join(input_structure_path3,f) for f in os.listdir(input_structure_path3) if '.xyz' in f ])
 
-#input_xyz , name_tag = input_xyz1 , 'trans1x'
-input_xyz , name_tag = input_xyz3 , 'oc20neb'
+input_xyz , name_tag = input_xyz1 , 'trans1x'
+#input_xyz , name_tag = input_xyz3 , 'oc20neb'
 #input_xyz , name_tag = [input_xyz1, input_xyz3] , 'bothset'
-input_xyz = input_xyz[:10]
+input_xyz = input_xyz[:1000]
 
 if isinstance(input_xyz[0], list):
     input_data = []
@@ -144,7 +144,7 @@ for typ in [ 'train_data', 'val_data', 'test_data' ]:
     
     total_mae, total_rmse, total_dmae = [],[],[]
     for n, f in enumerate(data):
-        if n%500:
+        if n%500==0:
             print('-->',n)
         reac, ts_true, prod = read(str(f), index=":")
         ts_pred, active_atoms_index, compare_TS  = predict_ts(reac, prod, struct_feat, model, device, ts_true)

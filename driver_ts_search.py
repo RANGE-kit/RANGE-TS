@@ -4,8 +4,8 @@ Created on Mon Sep 22 09:57:00 2025
 
 @author: d2j
 """
-from data_feature_editor import Structure_feature
-from model_EGNN import EGNN, split_data ##, train_epoch, validate
+from RANGE_ts.data_feature_editor import Structure_feature
+from RANGE_ts.model_nn import EGNN, split_data ##, train_epoch, validate
 
 from ase.io import read, write
 from ase.db import connect
