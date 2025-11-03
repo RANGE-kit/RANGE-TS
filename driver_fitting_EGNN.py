@@ -33,6 +33,7 @@ parser.add_argument('--cutoff_active', type=float, default=5.0,  help='cutoff fo
 parser.add_argument('--cutoff_graph',  type=float, default=3.0,  help='cutoff for graph neighbor')
 parser.add_argument('--hidden',  type=int, default=8, help='hidden layer size')
 parser.add_argument('--nlayer',  type=int, default=3,  help='Num of layers')
+parser.add_argument('--force_model',  type=str, default='master_model.pt',  help='Force restart from a model')
 
 args = parser.parse_args()
 
@@ -41,6 +42,11 @@ hidden_layer_size = args.hidden
 n_layer = args.nlayer
 cutoff_active = args.cutoff_active
 cutoff_graph = args.cutoff_graph
+
+if os.path.exists(args.force_model):
+    force_restart_model = args.force_model
+else:
+    force_restart_model = None
 
 print( args )
 
@@ -64,8 +70,8 @@ input_xyz1 = sorted([ os.path.join(input_structure_path1,f) for f in os.listdir(
 input_xyz3 = sorted([ os.path.join(input_structure_path3,f) for f in os.listdir(input_structure_path3) if '.xyz' in f ])
 
 # Final input: pick one
-input_xyz , name_tag = input_xyz1 , 'trans1x'
-#input_xyz , name_tag = input_xyz3 , 'oc20neb'
+#input_xyz , name_tag = input_xyz1 , 'trans1x'
+input_xyz , name_tag = input_xyz3 , 'oc20neb'
 #input_xyz , name_tag = [input_xyz1, input_xyz3] , 'bothset'
 #input_xyz = input_xyz[:200]
 
@@ -102,7 +108,7 @@ else:
 hp = {"hidden": hidden_layer_size, "n_layer": n_layer, "max_feature_dim": feature_size}
 lr_start = 1e-3
 batch_size = 128
-max_epochs = 500
+max_epochs = 600
 
 model_pt_header = f"best_egnn-{name_tag}"
 current_model_pt, model_pt = determine_model_name(model_pt_header, ignore_existing=False)
@@ -118,6 +124,10 @@ val_loader   = DataLoader(data_splits['val_data'],   batch_size=batch_size, shuf
 test_loader  = DataLoader(data_splits['test_data'],  batch_size=batch_size, shuffle=True)
 
 # Build the model from scratch or previous checkpoint
+if force_restart_model is not None:
+    current_model_pt = force_restart_model
+    model_pt = 'next-'+force_restart_model
+
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 if current_model_pt is None:
     print("Initialize ML model...")
@@ -142,6 +152,9 @@ else:  # Restart training
 
     start_epoch = ckpt["epoch"] + 1
     best = ckpt["best_loss"]
+    if force_restart_model is not None:
+        best = 1e3
+
 
 # Know the model
 print('Model information: ')

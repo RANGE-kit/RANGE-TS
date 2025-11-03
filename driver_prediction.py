@@ -33,13 +33,15 @@ parser.add_argument('--feature', type=int, default=64, help='max feature size')
 parser.add_argument('--cutoff_active', type=float, default=5.0,  help='cutoff for active atoms')
 parser.add_argument('--cutoff_graph',  type=float, default=3.0,  help='cutoff for graph neighbor')
 parser.add_argument('--model',   type=str, help='model path', default='best.pt')
+parser.add_argument('--swap_rp', type=str, help='if swap R and P position', default='off')
 args = parser.parse_args()
 print( args )
 
 feature_size = args.feature
-current_model_pt = 'best_egnn-trans1x-001.pt' # args.model
+current_model_pt = args.model
 cutoff_active = args.cutoff_active
 cutoff_graph = args.cutoff_graph
+if_swap_rp = args.swap_rp!='off'
 
 """
  ______________________________________________
@@ -92,7 +94,7 @@ input_xyz3 = sorted([ os.path.join(input_structure_path3,f) for f in os.listdir(
 input_xyz , name_tag = input_xyz1 , 'trans1x'
 #input_xyz , name_tag = input_xyz3 , 'oc20neb'
 #input_xyz , name_tag = [input_xyz1, input_xyz3] , 'bothset'
-input_xyz = input_xyz[:1000]
+#input_xyz = input_xyz[:1000]
 
 if isinstance(input_xyz[0], list):
     input_data = []
@@ -119,8 +121,8 @@ def predict_ts(input_reac, input_prod, Struct_feature_class, model_trained, devi
         pred_pos = pred_coord_dense[0, :n_real].cpu().numpy()        # The read atoms in the output (delta to active reac/prod center)
     # Make the TS structure
     active_ts = active_reac.copy()
-    active_ts.positions = (active_reac.positions + active_prod.positions)/2  # Interpolation of reac and product
-    active_ts.positions += pred_pos   # The real coord of active TS 
+    #active_ts.positions = (active_reac.positions + active_prod.positions)/2  # Interpolation of reac and product
+    active_ts.positions = pred_pos   # The real coord of active TS 
     ts = Struct_feature_class.reverse_R_and_t(active_reac, R, t)  # Reverse the preprocess for TS structure
     #  Write TS back in ASE
     ts_pred = input_reac.copy()    # The original structure system
@@ -137,6 +139,9 @@ def predict_ts(input_reac, input_prod, Struct_feature_class, model_trained, devi
 
 # Now predict the input structures
 output_db_header = f"output_{name_tag}_"
+if if_swap_rp:
+    output_db_header += "RPswaped_"
+
 for typ in [ 'train_data', 'val_data', 'test_data' ]:
     data = data_splits[typ]
     output_log = output_db_header + typ + '.log'
@@ -146,7 +151,11 @@ for typ in [ 'train_data', 'val_data', 'test_data' ]:
     for n, f in enumerate(data):
         if n%500==0:
             print('-->',n)
-        reac, ts_true, prod = read(str(f), index=":")
+        if not if_swap_rp:
+            reac, ts_true, prod = read(str(f), index=":")
+        else:
+            prod, ts_true, reac = read(str(f), index=":")
+
         ts_pred, active_atoms_index, compare_TS  = predict_ts(reac, prod, struct_feat, model, device, ts_true)
         ts, ts_ref = compare_TS[0], compare_TS[1]  # if we consider the error in active atoms 
 
@@ -199,7 +208,7 @@ for typ in [ 'train_data', 'val_data', 'test_data' ]:
     log_file.append( f'Average: RMSE = {rmse_avg:.3f} +/- {rmse_sem:.3f} \n' )
     log_file.append( f'Average: DMAE = {dmae_avg:.3f} +/- {dmae_sem:.3f} \n' )
 
-with open('Model_info.log','w') as f1:
+with open(f'{output_db_header}_Model_Info.log','w') as f1:
     for line in log_file:
         f1.write( line )
 
