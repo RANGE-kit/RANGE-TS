@@ -45,9 +45,31 @@ class EGNNLayer(MessagePassing):
         inp = torch.cat([aggr_out, x], dim=-1)
         return self.node_mlp(inp)
 
+#  ---------- Refine layer ----------
+class RefineEGNNLayer(MessagePassing):
+    def __init__(self, hidden=32):
+        super().__init__(aggr='mean')
+        self.msg_mlp = nn.Sequential(
+            nn.Linear(2 * hidden + 1, hidden), nn.SiLU(),
+            nn.Linear(hidden, hidden))
+        self.update_mlp = nn.Linear(hidden + hidden, 3)   # vector Δx
+
+    def forward(self, h, edge_index, edge_attr, pos):
+        # pos is the CURRENT coordinate (guess or previous refined)
+        return pos + self.propagate(edge_index, x=h, edge_attr=edge_attr, pos=pos)
+
+    def message(self, x_j, edge_attr, pos_i, pos_j):
+        # relative vector + node features
+        rel_vec = (pos_j - pos_i) / (torch.norm(pos_j - pos_i, dim=-1, keepdim=True) + 1e-6)
+        inp = torch.cat([x_j, edge_attr, rel_vec], dim=1)
+        return self.msg_mlp(inp)
+
+    def update(self, aggr_out, x):
+        return self.update_mlp(torch.cat([aggr_out, x], dim=1))
+
 # ---------- model ----------
 class EGNN(nn.Module):
-    def __init__(self, node_in=17, hidden=16, edge_in=4, n_layer=1, max_feature_dim=64):
+    def __init__(self, node_in=17, hidden=16, edge_in=4, n_layer=1, max_feature_dim=64, refine=True):
         super().__init__()
         #self.Z_embed = nn.Embedding(118, 16)   # look-up table for Z: 118 elements, 16 dims. Too many parameters
         # ---- low-rank Z embedding  (118 → 4 → 8)  ----
@@ -60,13 +82,17 @@ class EGNN(nn.Module):
         self.out = nn.Linear(hidden, 3)          # Output layer: predict (dx, dy, dz)
         self.nmax = max_feature_dim
         
-        self.energy_head = nn.Sequential(
-            nn.Linear(hidden, 16),
-            nn.SiLU(),
-            nn.Linear(16, 1)        # 1 scalar per graph
-            )
+        self.refine = refine 
+        if refine:
+            self.refine_layer = RefineEGNNLayer(hidden)
+            
+        #self.energy_head = nn.Sequential(
+        #    nn.Linear(hidden, 16),
+        #    nn.SiLU(),
+        #    nn.Linear(16, 1)        # 1 scalar per graph
+        #    )
 
-    def forward(self, data):
+    def forward(self, data, pos_guess=None):
         """
         data: torch_geometric.data.Data
               fields: x, edge_index, edge_attr, y, mask, batch
@@ -82,6 +108,10 @@ class EGNN(nn.Module):
         for layer in self.layers:
             h = h + layer(h, edge_index, edge_attr)   # residual
         coord = self.out(h)                            # (N, 3)  (sparse)
+        
+        if self.refine:
+            coord = self.refine_layer(h, data.edge_index, data.edge_attr, pos_guess)
+            
         # ---- reshape to dense (B, Nmax, 3) for masked loss ----
         coord, mask = to_dense_batch(coord, data.batch, max_num_nodes=self.nmax)
         mask = data.mask.reshape(mask.shape)
