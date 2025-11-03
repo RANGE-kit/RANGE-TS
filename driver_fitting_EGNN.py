@@ -6,8 +6,7 @@ Created on Mon Sep 22 09:57:00 2025
 """
 from RANGE_ts.data_feature_editor import Structure_feature
 from RANGE_ts.model_nn import EGNN, train_epoch, validate, split_data
-
-from utility import determine_model_name
+from RANGE_ts.utility import determine_model_name
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -30,10 +29,10 @@ os.environ['KMP_DUPLICATE_LIB_OK'] = 'True'
 """
 parser = argparse.ArgumentParser()
 parser.add_argument('--feature', type=int, default=64, help='max feature size')
-parser.add_argument('--hidden',  type=int, default=8, help='hidden layer size')
-parser.add_argument('--nlayer',  type=int, default=3,  help='Num of layers')
 parser.add_argument('--cutoff_active', type=float, default=5.0,  help='cutoff for active atoms')
 parser.add_argument('--cutoff_graph',  type=float, default=3.0,  help='cutoff for graph neighbor')
+parser.add_argument('--hidden',  type=int, default=8, help='hidden layer size')
+parser.add_argument('--nlayer',  type=int, default=3,  help='Num of layers')
 
 args = parser.parse_args()
 
@@ -53,7 +52,7 @@ print( args )
 
 # ---------------- Data setting part ---------------
 #structure_path='C:/Users/d2j/OneDrive - Oak Ridge National Laboratory/Research_folder/Project_002_Glob_optimizer/Transition_search/Converted_dataset/'
-structure_path = '../Converted_dataset/'
+structure_path = '/global/cfs/cdirs/m3269/difan/transition_state/RANGE-TS/Converted_dataset/'
 
 data_path1 = 'transition1x_TS/'
 data_path3 = 'oc20neb_TS_IndexCheckedForTS/'
@@ -71,7 +70,8 @@ input_xyz , name_tag = input_xyz1 , 'trans1x'
 #input_xyz = input_xyz[:200]
 
 # ---------------- Feature part ---------------
-output_data_path = '../Saved_feature-'+name_tag+'.pkl'
+name_tag = name_tag + f'f{feature_size}-Ra{cutoff_active}'
+output_data_path = 'Saved_feature-' +name_tag+ '.pkl'
 #feature_size = 64
 
 # Initialize feature from scratch and save/update feature instance
@@ -86,7 +86,7 @@ if not os.path.exists(output_data_path):
     # Write to file for re-use
     with open(output_data_path, "wb") as f1:
         pickle.dump(struct_feat, f1)
-else:    
+else:
     # Or load feature 
     print('Laoding feature process...')
     with open(output_data_path, "rb") as f1:
@@ -111,7 +111,7 @@ current_model_pt, model_pt = determine_model_name(model_pt_header, ignore_existi
 # Split data
 input_data = struct_feat.trajectory_features
 print('Total data size: ', len(input_data) )
-data_splits = split_data(input_data, test_size=0.2, val_size=0.2, seed=42, input_format=input_xyz, swap_rp=True)
+data_splits = split_data( input_data, test_size=0.2, val_size=0.2, seed=42, input_format=input_xyz )
 
 train_loader = DataLoader(data_splits['train_data'], batch_size=batch_size, shuffle=True)#, drop_last=True)
 val_loader   = DataLoader(data_splits['val_data'],   batch_size=batch_size, shuffle=True)
@@ -157,13 +157,14 @@ print( f'Start training using {device} ... Model will be saved to {model_pt}' )
 performance_track = []
 patience = 0 # early stop counter
 for epoch in range(start_epoch, max_epochs + 1):
-    tr_loss_mae, tr_loss_rmse = train_epoch(model, train_loader, opt, device)
-    vl_loss_mae, vl_loss_rmse = validate(model, val_loader, device)                        
-    sched.step(vl_loss_rmse)
-    print(f"epoch {epoch:03d} | train MAE {tr_loss_mae:.5f} Å | val MAE {vl_loss_mae:.5f} Å | train RMSE {tr_loss_rmse:.5f} Å | val RMSE {vl_loss_rmse:.5f} Å")
-    performance_track.append( [epoch, tr_loss_mae, vl_loss_mae, tr_loss_rmse, vl_loss_rmse] )
-    if vl_loss_rmse < best:
-        best = vl_loss_rmse
+    tr_loss_mae, tr_loss_rmse, tr_loss_wrmse = train_epoch(model, train_loader, opt, device)
+    vl_loss_mae, vl_loss_rmse, vl_loss_wrmse = validate(model, val_loader, device)                        
+    target_loss = vl_loss_wrmse
+    sched.step( target_loss )
+    print(f"epoch {epoch:03d} | train MAE {tr_loss_mae:.5f} Å | val MAE {vl_loss_mae:.5f} Å | train RMSE {tr_loss_rmse:.5f} Å | val RMSE {vl_loss_rmse:.5f} Å | train RMSE {tr_loss_wrmse:.5f} Å | val RMSE {vl_loss_wrmse:.5f} Å ")
+    performance_track.append( [ epoch, tr_loss_mae, vl_loss_mae, tr_loss_rmse, vl_loss_rmse, tr_loss_wrmse.cpu().detach().numpy(), vl_loss_wrmse.cpu().detach().numpy() ] )
+    if target_loss < best:
+        best = target_loss
         torch.save(model.state_dict(), model_pt)
         torch.save( {"epoch": epoch, "optimizer_state": opt.state_dict(), "scheduler_state": sched.state_dict(),
                      "best_loss": best, "hp": hp, "model_state": model.state_dict() }, model_pt)
@@ -177,9 +178,9 @@ print("Best val MAE/RMSE (Å):", best)
 
 # ---------- test ----------
 #model.load_state_dict(torch.load(model_pt))
-test_mae, test_rmse = validate(model, test_loader, device)                      
-print(f"Test MAE and RMSE (Å): {test_mae:.5f} {test_rmse:.5f}")
-
+test_mae, test_rmse, test_wrmse = validate(model, test_loader, device)                      
+print(f"Test MAE/RMSE/WRMSE (Å): {test_mae:.5f} {test_rmse:.5f}")
+"""
 # Plot results
 fig, axs = plt.subplots(1,3,figsize=(9,2.5),tight_layout=True)
 #len_active = [len(a) for a in struct_feat.active_lists]
@@ -203,7 +204,7 @@ axs[2].set_ylim( test_rmse*0.8, test_rmse*1.2 )
 
 #plt.savefig("learning_curve.png", dpi=200)
 #plt.show()
-
+"""
 with open('lc-'+model_pt[:-3]+'.log', 'w') as f1:
     f1.write("epoch, train MAE (Å), val MAE (Å), train RMSE (Å), val RMSE (Å) \n")
     for t in performance_track:

@@ -111,66 +111,74 @@ def clash_penalty(pred, mask, min_sep=0.8, steepness=2):
     return penalty
 
 # ---------- masked loss ----------
-def masked_loss(pred, tgt, mask, batch, x, ener_pred, ener_tgt, energy_ignored=True, lambda_clash=0.5, lambda_energy=0.5 ):
+def masked_loss(pred, tgt, mask, batch, x, ener_pred, ener_tgt, energy_ignored=True, lambda_clash=0.5 ):
     tgt_dense, _ = to_dense_batch(tgt, batch, max_num_nodes=mask.size(1))
     cent_dense, _ = to_dense_batch(x[:, 1:4], batch, max_num_nodes=mask.size(1)) # The interpolated center of reac and prod Shape (B,Nmax,3)
-    #disp_dense, _ = to_dense_batch(x[:, 4:5], batch, max_num_nodes=mask.size(1))     # The displacement from reac to prod. Shape (B,Nmax,1)
-    #disp = disp/disp.mean()  # convert disp to weighting
-    disp = 1
     
     delta_true = tgt_dense - cent_dense
     delta_pred = pred - cent_dense
     # MAE
-    loss = torch.mean( disp*torch.abs(delta_pred - delta_true), dim=2)  # shape B, Nmax
+    loss = torch.mean( torch.abs(delta_pred - delta_true), dim=2)  # shape B, Nmax
     mae_masked = (loss*mask).sum() / mask.sum()   # masked loss in this batch
     # Mean Squared Error
-    loss = torch.mean( disp*((delta_pred - delta_true)**2), dim=2)  # shape B, Nmax
+    loss = torch.mean( (delta_pred - delta_true)**2, dim=2)  # shape B, Nmax
     loss = (loss*mask).sum() / mask.sum()  # MSE
     rmse_masked = torch.sqrt(loss)
-    
+    # Displacement corrected, weighted RMSE:
+    disp_dense, _ = to_dense_batch(x[:, 4:5], batch, max_num_nodes=mask.size(1))     # The displacement from reac to prod. Shape (B,Nmax,1)
+    #disp_dense = disp_dense/disp_dense.mean()  # convert disp to weighting
+
+    loss = torch.mean( (delta_pred - delta_true)**2, dim=2)  # shape B, Nmax
+    loss = disp_dense.squeeze(-1) * loss # Weighted
+    loss = (loss*mask).sum() / mask.sum()  # MSE
+    wrmse_masked = torch.sqrt(loss) 
+
     # Overlap penalty
     clash = clash_penalty(pred, mask) * lambda_clash
     mae_masked = mae_masked + clash
     rmse_masked = rmse_masked + clash
+    wrmse_masked = wrmse_masked + clash
     
     # Energy term
     #if not energy_ignored:
     #    ener_tgt_dense, _ = to_dense_batch(ener_tgt, batch, max_num_nodes=mask.size(1))
     #    ener_pred - ener_tgt_dense
         
-    return mae_masked, rmse_masked
+    return mae_masked, rmse_masked, wrmse_masked
 
 # ---------- train / val ----------
 def train_epoch(model, loader, optimizer, device, energy_ignored=True):
     model.train()
-    total_mae, total_rmse = 0., 0.
+    total_mae, total_rmse, total_wrmse = 0., 0., 0.
     for n, data in enumerate(loader):
         data = data.to(device)
         optimizer.zero_grad()
         pred, mask, pred_ener = model(data)
-        loss_mae, loss_rmse = masked_loss(pred, data.y, mask, data.batch, data.x, pred_ener, data.y_ener, energy_ignored)
-        loss_rmse.backward()
+        loss_mae, loss_rmse, loss_wrmse = masked_loss(pred, data.y, mask, data.batch, data.x, pred_ener, data.y_ener, energy_ignored)
+        loss_wrmse.backward()
         optimizer.step()
         total_mae += loss_mae.item() * data.num_graphs
         total_rmse += loss_rmse.item() * data.num_graphs
-    return total_mae/len(loader.dataset) , total_rmse/len(loader.dataset)
+        total_wrmse += loss_wrmse * data.num_graphs
+    return total_mae/len(loader.dataset) , total_rmse/len(loader.dataset), total_wrmse/len(loader.dataset)
 
 def validate(model, loader, device, energy_ignored=True):
     model.eval()
-    total_mae, total_rmse = 0., 0.
+    total_mae, total_rmse, total_wrmse = 0., 0., 0.
     with torch.no_grad():
         for data in loader:
             data = data.to(device)
             pred, mask, pred_ener = model(data)
-            loss_mae, loss_rmse = masked_loss(pred, data.y, mask, data.batch, data.x, pred_ener, data.y_ener, energy_ignored)
+            loss_mae, loss_rmse, loss_wrmse = masked_loss(pred, data.y, mask, data.batch, data.x, pred_ener, data.y_ener, energy_ignored)
             total_mae += loss_mae.item() * data.num_graphs
             total_rmse += loss_rmse.item() * data.num_graphs
-    return total_mae/len(loader.dataset) , total_rmse/len(loader.dataset)
+            total_wrmse += loss_wrmse * data.num_graphs
+    return total_mae/len(loader.dataset) , total_rmse/len(loader.dataset), total_wrmse/len(loader.dataset)
 
 # ---------- split ----------
 from sklearn.model_selection import train_test_split
 
-def split_data(data_list, test_size=0.2, val_size=0.2, seed=42, input_format=[None], swap_rp=True):
+def split_data(data_list, test_size=0.2, val_size=0.2, seed=42, input_format=[None] ):
     if isinstance(input_format[0], list):  # if input is a list of data_list
         train, val, test = [],[],[]
         sub_size = [0]+[ len(d) for d in input_format ] # the length of each sub-set
@@ -184,10 +192,6 @@ def split_data(data_list, test_size=0.2, val_size=0.2, seed=42, input_format=[No
             train += train_part
             val += val_part 
             test += test_part 
-        #rng = np.random.default_rng(seed=42)
-        #train= rng.shuffle( train )
-        #val  = rng.shuffle( val )
-        #test = rng.shuffle( test )
     else:  # if input is a list of data already
         train_val, test = train_test_split(data_list, test_size=test_size, random_state=seed)
         train, val = train_test_split(train_val, test_size=val_size/(1-test_size), random_state=seed)
