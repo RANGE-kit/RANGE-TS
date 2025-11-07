@@ -273,7 +273,8 @@ class Structure_feature:
         # ---- node features ----
         cent = (pos1 + pos2) / 2
         dist = np.linalg.norm(cent - pos1, axis=1)
-        x = [ Z[:, None], cent, dist[:, None], pos1-pos2 ] # Each item has a shape of (Feature_size, X); X total length =1+3+3+1=8
+        #x = [ Z[:, None], cent, dist[:, None], pos1-pos2 ] # Each item has a shape of (Feature_size, X); X total length =1+3+3+1=8
+        x = [ Z[:, None], pos1, pos2 ] # Each item has a shape of (Feature_size, X); X total length =1+3+3+1=8
         
         # ---- graph edges: fully connected ≤ cutoff ----
         pos = torch.tensor(pos1, dtype=torch.float)
@@ -315,8 +316,8 @@ class Structure_feature:
             tgt = tgt - cent  # like delta-learning. We implement this later.
             
         x = np.concatenate(x, axis=1)  # size 10
-        edge_attr = torch.cat([edge_attr1, edge_attr2, edge_attr3, edge_attr4], dim=1)   # (E,4) 
-        #edge_attr = torch.cat([edge_attr4, edge_attr3], dim=1)   # (E,?) 
+        #edge_attr = torch.cat([edge_attr1, edge_attr2, edge_attr3, edge_attr4], dim=1)   # (E,4) 
+        edge_attr = torch.cat([edge_attr4], dim=1)   # (E,?) 
 
         data = Data(x = torch.tensor(x, dtype=torch.float),
                     edge_index = edge_index,

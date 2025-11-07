@@ -31,7 +31,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument('--feature', type=int, default=64, help='max feature size')
 parser.add_argument('--cutoff_active', type=float, default=5.0,  help='cutoff for active atoms')
 parser.add_argument('--cutoff_graph',  type=float, default=5.0,  help='cutoff for graph neighbor')
-parser.add_argument('--hidden',  type=int, default=8, help='hidden layer size')
+parser.add_argument('--hidden',  type=int, default=128, help='hidden layer size')
 parser.add_argument('--nlayer',  type=int, default=1,  help='Num of layers')
 parser.add_argument('--force_model',  type=str, default='master_model.pt',  help='Force restart from a model')
 
@@ -78,6 +78,7 @@ input_xyz , name_tag = input_xyz1 , 'trans1x'
 # ---------------- Feature part ---------------
 name_tag = name_tag + f'f{feature_size}-Ra{cutoff_active}'
 output_data_path = 'Saved_feature-' +name_tag+ '.pkl'
+#output_data_path = 'Saved_feature-oc20neb.pkl'
 #feature_size = 64
 
 # Initialize feature from scratch and save/update feature instance

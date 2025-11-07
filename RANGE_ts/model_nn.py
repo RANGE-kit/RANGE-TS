@@ -20,17 +20,14 @@ class mGNNLayer(MessagePassing):
     def __init__(self, node_dim, edge_dim, hidden, dropout=0.1):
         super().__init__(aggr='mean')
         self.msg_mlp = nn.Sequential(
-            nn.Linear(edge_dim + node_dim, hidden), 
-            nn.SiLU(),
-            nn.Dropout(dropout),             # regularize message computation
-            nn.Linear(hidden, hidden), 
-            nn.SiLU(),
-            nn.Dropout(dropout),  # only on scalar node features
+            nn.Linear(edge_dim + node_dim, hidden), nn.SiLU(),
+            #nn.Dropout(dropout),             # regularize message computation
+            nn.Linear(hidden, hidden), nn.SiLU(),
+            #nn.Dropout(dropout),  # only on scalar node features
             )
         self.node_mlp = nn.Sequential(
-            nn.Linear(hidden + node_dim, hidden), 
-            nn.SiLU(),
-            nn.Dropout(dropout),       # regularize node update
+            nn.Linear(hidden + node_dim, hidden), nn.SiLU(),
+            #nn.Dropout(dropout),       # regularize node update
             nn.Linear(hidden, node_dim)
             )
 
@@ -38,7 +35,7 @@ class mGNNLayer(MessagePassing):
         return self.propagate(edge_index, x=x, edge_attr=edge_attr)
 
     def message(self, x_j, edge_attr):
-        inp = torch.cat([x_j, edge_attr], dim=1)
+        inp = torch.cat([x_j, edge_attr], dim=-1)
         return self.msg_mlp(inp)
 
     def update(self, aggr_out, x):
@@ -47,7 +44,7 @@ class mGNNLayer(MessagePassing):
 
 # ---------- model ----------
 class mGNN(nn.Module):
-    def __init__(self, node_in=8, hidden=16, edge_in=4, n_layer=1, max_feature_dim=64):
+    def __init__(self, node_in=7, hidden=64, edge_in=1, n_layer=3, max_feature_dim=64):
         super().__init__()
         self.embed = nn.Linear(node_in, hidden)  # Input layer
         self.layers = nn.ModuleList([mGNNLayer(hidden, edge_in, hidden) for _ in range(n_layer)])

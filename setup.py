@@ -12,7 +12,7 @@ setup(
     version="1.0",
     author="Difan Zhang",
     author_email="zhangd2@ornl.gov",
-    description="RANGE-TS: a TS search",
+    description="RANGE-TS: a TS search using RANGE",
     long_description=open("README.md", encoding="utf-8").read(),
     long_description_content_type=" ",
     url="https://github.com/RANGE-kit/RANGE-TS",
