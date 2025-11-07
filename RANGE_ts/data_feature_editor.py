@@ -272,7 +272,7 @@ class Structure_feature:
         pos2, _, _    = self.pad_or_truncate(prod)
         # ---- node features ----
         cent = (pos1 + pos2) / 2
-        dist = np.linalg.norm(pos1 - pos2, axis=1)
+        dist = np.linalg.norm(cent - pos1, axis=1)
         x = [ Z[:, None], cent, dist[:, None], pos1-pos2 ] # Each item has a shape of (Feature_size, X); X total length =1+3+3+1=8
         
         # ---- graph edges: fully connected ≤ cutoff ----
@@ -287,7 +287,7 @@ class Structure_feature:
         # Always compute the short range coordination number for node feature 
         cn1 = torch.sum(pdist1<=2.2, dim=1, keepdim=True)
         cn2 = torch.sum(pdist2<=2.2, dim=1, keepdim=True)
-        x += [ cn1, cn2 ] # total length = 8+2 = 10
+        #x += [ cn1, cn2 ] # total length = 8+2 = 10
         
         edge_mask = torch.logical_or(edge_mask1,edge_mask2) 
         edge_index = dense_to_sparse(edge_mask)[0]    # output dim should be (2,E)  
@@ -312,19 +312,20 @@ class Structure_feature:
         # For prediction, this is ignored. For training, this gets the target
         if ts is not None:
             tgt, _, _    = self.pad_or_truncate(ts)
-            #tgt = tgt - cent  # like delta-learning. We implement this later.
+            tgt = tgt - cent  # like delta-learning. We implement this later.
             
         x = np.concatenate(x, axis=1)  # size 10
         edge_attr = torch.cat([edge_attr1, edge_attr2, edge_attr3, edge_attr4], dim=1)   # (E,4) 
-        
+        #edge_attr = torch.cat([edge_attr4, edge_attr3], dim=1)   # (E,?) 
+
         data = Data(x = torch.tensor(x, dtype=torch.float),
                     edge_index = edge_index,
                     edge_attr = edge_attr,
                     y = torch.tensor(tgt, dtype=torch.float) if ts is not None else None,
                     mask = torch.tensor(mask, dtype=torch.bool),
                     batch = batch,
-                    x_ener = torch.tensor([0,0], dtype=torch.float),
-                    y_ener = torch.tensor(0, dtype=torch.float),
+                    x_ener = torch.tensor([0,0], dtype=torch.float),  # For future use
+                    y_ener = torch.tensor(0, dtype=torch.float),  # For future use
                     )
         return  data
     

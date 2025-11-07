@@ -5,7 +5,7 @@ Created on Mon Sep 22 09:57:00 2025
 @author: d2j
 """
 from RANGE_ts.data_feature_editor import Structure_feature
-from RANGE_ts.model_nn import EGNN, train_epoch, validate, split_data
+from RANGE_ts.model_nn import mGNN, eGNN, aGNN, train_epoch, validate, split_data
 from RANGE_ts.utility import determine_model_name
 
 import matplotlib.pyplot as plt
@@ -30,9 +30,9 @@ os.environ['KMP_DUPLICATE_LIB_OK'] = 'True'
 parser = argparse.ArgumentParser()
 parser.add_argument('--feature', type=int, default=64, help='max feature size')
 parser.add_argument('--cutoff_active', type=float, default=5.0,  help='cutoff for active atoms')
-parser.add_argument('--cutoff_graph',  type=float, default=3.0,  help='cutoff for graph neighbor')
+parser.add_argument('--cutoff_graph',  type=float, default=5.0,  help='cutoff for graph neighbor')
 parser.add_argument('--hidden',  type=int, default=8, help='hidden layer size')
-parser.add_argument('--nlayer',  type=int, default=3,  help='Num of layers')
+parser.add_argument('--nlayer',  type=int, default=1,  help='Num of layers')
 parser.add_argument('--force_model',  type=str, default='master_model.pt',  help='Force restart from a model')
 
 args = parser.parse_args()
@@ -58,7 +58,7 @@ print( args )
 
 # ---------------- Data setting part ---------------
 #structure_path='C:/Users/d2j/OneDrive - Oak Ridge National Laboratory/Research_folder/Project_002_Glob_optimizer/Transition_search/Converted_dataset/'
-structure_path = '/global/cfs/cdirs/m3269/difan/transition_state/RANGE-TS/Converted_dataset/'
+structure_path = './Converted_dataset/'
 
 data_path1 = 'transition1x_TS/'
 data_path3 = 'oc20neb_TS_IndexCheckedForTS/'
@@ -70,8 +70,8 @@ input_xyz1 = sorted([ os.path.join(input_structure_path1,f) for f in os.listdir(
 input_xyz3 = sorted([ os.path.join(input_structure_path3,f) for f in os.listdir(input_structure_path3) if '.xyz' in f ])
 
 # Final input: pick one
-#input_xyz , name_tag = input_xyz1 , 'trans1x'
-input_xyz , name_tag = input_xyz3 , 'oc20neb'
+input_xyz , name_tag = input_xyz1 , 'trans1x'
+#input_xyz , name_tag = input_xyz3 , 'oc20neb'
 #input_xyz , name_tag = [input_xyz1, input_xyz3] , 'bothset'
 #input_xyz = input_xyz[:200]
 
@@ -88,7 +88,7 @@ if not os.path.exists(output_data_path):
     struct_feat.load_trajectories(input_xyz)        # load traj
     struct_feat.compute_feature_lists(move_thr=0.2) # compute manipulation info
     struct_feat.generate_active_traj(output_data_path=None)  # generate represetative traj (active traj)
-    struct_feat.generate_dataset_representation(if_rp_swap_included=True)   # generate representation (e.g. graph)
+    struct_feat.generate_dataset_representation(if_rp_swap_included=False)   # generate representation (e.g. graph)
     # Write to file for re-use
     with open(output_data_path, "wb") as f1:
         pickle.dump(struct_feat, f1)
@@ -134,13 +134,13 @@ if current_model_pt is None:
     best = 1e3
     start_epoch = 1
     #model = EGNN(node_in=8, hidden=64, edge_in=1, n_layer=3, max_feature_dim=feature_size).to(device)
-    model = EGNN(**hp).to(device)
+    model = mGNN(**hp).to(device)
     opt   = torch.optim.AdamW(model.parameters(), lr=lr_start, weight_decay=1e-4) # Consider weight decay (L2 regularization)
     sched = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, patience=20, factor=0.5)
 else:  # Restart training 
     print(f"Reload ML model from {current_model_pt}...")
     ckpt = torch.load(current_model_pt, map_location=device)
-    model = EGNN(**ckpt["hp"]).to(device)
+    model = mGNN(**ckpt["hp"]).to(device)
     model.load_state_dict( ckpt["model_state"] )
     #model.load_state_dict(torch.load(checkpoint, map_location=device))
     model.eval()
@@ -172,9 +172,9 @@ patience = 0 # early stop counter
 for epoch in range(start_epoch, max_epochs + 1):
     tr_loss_mae, tr_loss_rmse, tr_loss_wrmse = train_epoch(model, train_loader, opt, device)
     vl_loss_mae, vl_loss_rmse, vl_loss_wrmse = validate(model, val_loader, device)                        
-    target_loss = vl_loss_wrmse
+    target_loss = vl_loss_rmse
     sched.step( target_loss )
-    print(f"epoch {epoch:03d} | train MAE {tr_loss_mae:.5f} Å | val MAE {vl_loss_mae:.5f} Å | train RMSE {tr_loss_rmse:.5f} Å | val RMSE {vl_loss_rmse:.5f} Å | train RMSE {tr_loss_wrmse:.5f} Å | val RMSE {vl_loss_wrmse:.5f} Å ")
+    print(f"Epoch's train&val MAE/RMSE/WRMSE(Å): {epoch:03d} | {tr_loss_mae:.5f}, {vl_loss_mae:.5f} | {tr_loss_rmse:.5f} {vl_loss_rmse:.5f} | {tr_loss_wrmse:.5f} {vl_loss_wrmse:.5f}")
     performance_track.append( [ epoch, tr_loss_mae, vl_loss_mae, tr_loss_rmse, vl_loss_rmse, tr_loss_wrmse.cpu().detach().numpy(), vl_loss_wrmse.cpu().detach().numpy() ] )
     if target_loss < best:
         best = target_loss
@@ -192,7 +192,7 @@ print("Best val MAE/RMSE (Å):", best)
 # ---------- test ----------
 #model.load_state_dict(torch.load(model_pt))
 test_mae, test_rmse, test_wrmse = validate(model, test_loader, device)                      
-print(f"Test MAE/RMSE/WRMSE (Å): {test_mae:.5f} {test_rmse:.5f}")
+print(f"Test MAE/RMSE/WRMSE (Å): {test_mae:.5f} {test_rmse:.5f} {test_wrmse:.5f}")
 """
 # Plot results
 fig, axs = plt.subplots(1,3,figsize=(9,2.5),tight_layout=True)
