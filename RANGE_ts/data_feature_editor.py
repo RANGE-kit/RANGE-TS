@@ -270,59 +270,79 @@ class Structure_feature:
     def atoms_to_graph(self, reac, prod, ts=None):
         pos1, Z, mask = self.pad_or_truncate(reac)
         pos2, _, _    = self.pad_or_truncate(prod)
+        
+        pos1_tensor = torch.tensor(pos1, dtype=torch.float)
+        pos2_tensor = torch.tensor(pos2, dtype=torch.float)
+        
+        center = (pos1_tensor + pos2_tensor)*0.5
+        pos1_centered = pos1_tensor - center
+        pos2_centered = pos2_tensor - center
+        
         # ---- node features ----
-        cent = (pos1 + pos2) / 2
-        dist = np.linalg.norm(cent - pos1, axis=1)
-        #x = [ Z[:, None], cent, dist[:, None], pos1-pos2 ] # Each item has a shape of (Feature_size, X); X total length =1+3+3+1=8
-        x = [ Z[:, None], pos1, pos2 ] # Each item has a shape of (Feature_size, X); X total length =1+3+3+1=8
+        disp = pos2_tensor - pos1_centered  # (N,3)
+        disp_length = torch.norm(disp, dim=1, keepdim=True)    # (N,1)
         
-        # ---- graph edges: fully connected ≤ cutoff ----
-        pos = torch.tensor(pos1, dtype=torch.float)
-        pdist1 = torch.cdist(pos[None], pos[None], p=2).squeeze(0)
-        edge_mask1 = pdist1 <= self.cutoff_graph_neighbor
-        
-        pos = torch.tensor(pos2, dtype=torch.float)
-        pdist2 = torch.cdist(pos[None], pos[None], p=2).squeeze(0)
-        edge_mask2 = pdist2 <= self.cutoff_graph_neighbor
-
+        pdist1 = torch.cdist(pos1_tensor[None], pos1_tensor[None], p=2).squeeze(0)
+        pdist2 = torch.cdist(pos2_tensor[None], pos2_tensor[None], p=2).squeeze(0)
         # Always compute the short range coordination number for node feature 
-        cn1 = torch.sum(pdist1<=2.2, dim=1, keepdim=True)
-        cn2 = torch.sum(pdist2<=2.2, dim=1, keepdim=True)
-        #x += [ cn1, cn2 ] # total length = 8+2 = 10
+        cn1 = torch.sum(pdist1<=2.2, dim=1, keepdim=True).float()   # (N,1)
+        cn2 = torch.sum(pdist2<=2.2, dim=1, keepdim=True).float()   # (N,1) 
+        cn_diff = cn2-cn1
         
-        edge_mask = torch.logical_or(edge_mask1,edge_mask2) 
+        # a shape of (Feature_size, X)
+        x = torch.cat([ torch.tensor(Z[:,None], dtype=torch.float),
+                        disp_length,
+                        disp,
+                        pos1_centered,
+                        cn1, cn2, cn_diff
+        ], dim=1)
+        
+
+        # ---- graph edges: fully connected ≤ cutoff ----
+        edge_mask1 = pdist1 <= self.cutoff_graph_neighbor
+        edge_mask2 = pdist2 <= self.cutoff_graph_neighbor
+        edge_mask = torch.logical_or(edge_mask1,edge_mask2)
+         
         edge_index = dense_to_sparse(edge_mask)[0]    # output dim should be (2,E)  
         
         edge_attr1 = pdist1[edge_mask].unsqueeze(-1)    # output dim should be (E,1)
         edge_attr2 = pdist2[edge_mask].unsqueeze(-1)    # output dim should be (E,1)
+        edge_attr3 = edge_attr2 - edge_attr1    # output dim should be (E,1)
         
-        bond_break = (pdist1 < 1.8) & (pdist2 > 2.2)   # breaking 
-        bond_form  = (pdist1 > 2.2) & (pdist2 < 1.8)   # forming 
-        BO_ij = (bond_break | bond_form).float()       # reacting bond flag 
-        edge_attr3 = BO_ij[edge_mask].unsqueeze(-1)    # output dim should be (E,1)
+        breaking = ((pdist1 < 1.8) & (pdist2 > 2.2))[edge_mask].float().unsqueeze(-1)
+        forming  = ((pdist1 > 2.2) & (pdist2 < 1.8))[edge_mask].float().unsqueeze(-1)
+        print( forming.shape )
+        edge_attr4 = torch.where(breaking + forming > 0, 1.0, 0.0).unsqueeze(-1)  # (E,1), bond breaking/formation flag
         
-        pdist = pdist2 - pdist1 
-        edge_attr4 = pdist[edge_mask].unsqueeze(-1)    # output dim should be (E,1)
+        # Directional vector
+        u1 = pos1_tensor[edge_index[0]] - pos1_tensor[edge_index[1]] # (E,3)
+        u2 = pos2_tensor[edge_index[0]] - pos2_tensor[edge_index[1]]
+        du1 = torch.norm(u1, dim=1, keepdim=True) + 1e-9
+        du2 = torch.norm(u2, dim=1, keepdim=True) + 1e-9
+        u1 = u1 / du1
+        u2 = u2 / du2 
+        
+        print( edge_attr1.shape, edge_attr2.shape, edge_attr3.shape, edge_attr4.shape, u1.shape, u2.shape )
+        
+        edge_attr = torch.cat([edge_attr1, edge_attr2, edge_attr3, u1, u2], dim=1)   # (E,?)
+
         
         # ---- build batch vector (every node in this sample = 0) ----
         n_real = int(mask.sum())                              # number of real atoms       
         batch = torch.zeros(n_real, dtype=torch.long)         # all nodes belong to graph 0
-        # pad batch to Nmax so to_dense_batch works
-        batch = F.pad(batch, (0, len(mask) - n_real), value=0)
+        batch = F.pad(batch, (0, len(mask) - n_real), value=0)  # pad batch to Nmax so to_dense_batch works
 
         # For prediction, this is ignored. For training, this gets the target
         if ts is not None:
             tgt, _, _    = self.pad_or_truncate(ts)
-            tgt = tgt - cent  # like delta-learning. We implement this later.
+            tgt =  torch.tensor(tgt, dtype=torch.float) - center  # like delta-learning. We implement this later.
+        else:
+            tgt = None
             
-        x = np.concatenate(x, axis=1)  # size 10
-        #edge_attr = torch.cat([edge_attr1, edge_attr2, edge_attr3, edge_attr4], dim=1)   # (E,4) 
-        edge_attr = torch.cat([edge_attr4], dim=1)   # (E,?) 
-
         data = Data(x = torch.tensor(x, dtype=torch.float),
                     edge_index = edge_index,
                     edge_attr = edge_attr,
-                    y = torch.tensor(tgt, dtype=torch.float) if ts is not None else None,
+                    y = tgt,
                     mask = torch.tensor(mask, dtype=torch.bool),
                     batch = batch,
                     x_ener = torch.tensor([0,0], dtype=torch.float),  # For future use

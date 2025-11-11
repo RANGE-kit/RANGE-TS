@@ -21,13 +21,13 @@ class mGNNLayer(MessagePassing):
         super().__init__(aggr='mean')
         self.msg_mlp = nn.Sequential(
             nn.Linear(edge_dim + node_dim, hidden), nn.SiLU(),
-            #nn.Dropout(dropout),             # regularize message computation
+            nn.Dropout(dropout),             # regularize message computation
             nn.Linear(hidden, hidden), nn.SiLU(),
             #nn.Dropout(dropout),  # only on scalar node features
             )
         self.node_mlp = nn.Sequential(
             nn.Linear(hidden + node_dim, hidden), nn.SiLU(),
-            #nn.Dropout(dropout),       # regularize node update
+            nn.Dropout(dropout),       # regularize node update
             nn.Linear(hidden, node_dim)
             )
 
@@ -44,7 +44,7 @@ class mGNNLayer(MessagePassing):
 
 # ---------- model ----------
 class mGNN(nn.Module):
-    def __init__(self, node_in=7, hidden=64, edge_in=1, n_layer=3, max_feature_dim=64):
+    def __init__(self, node_in=9, hidden=64, edge_in=1, n_layer=3, max_feature_dim=64):
         super().__init__()
         self.embed = nn.Linear(node_in, hidden)  # Input layer
         self.layers = nn.ModuleList([mGNNLayer(hidden, edge_in, hidden) for _ in range(n_layer)])
@@ -62,104 +62,33 @@ class mGNN(nn.Module):
         coord, mask = to_dense_batch(coord, data.batch, max_num_nodes=self.nmax)
         mask = data.mask.reshape(mask.shape)
         
-        # ---- energy branch ----
+        # ---- energy branch disabled now. For future implementation ----
         energy = None
         
         return coord, mask, energy
 
 """
-Enhanced GNN (edge-enhanced, layer-normalised, attention-augmented equivariant net)
-"""
-# ---------- 1.1  replace GNNLayer by an edge-enhanced version ----------
-class eGNNLayer(MessagePassing):
-    def __init__(self, node_dim, edge_dim, hidden, dropout=0.2):
-        super().__init__(aggr='mean')                      # 
-        self.edge_mlp = nn.Sequential(
-            nn.Linear(edge_dim, hidden),
-            nn.SiLU(),
-            nn.Dropout(dropout),
-            nn.Linear(hidden, hidden),
-            nn.SiLU()
-        )
-        self.msg_mlp = nn.Sequential(
-            nn.Linear(hidden + node_dim, hidden),
-            nn.SiLU(),
-            nn.Dropout(dropout),
-            nn.Linear(hidden, hidden)
-        )
-        self.node_mlp = nn.Sequential(
-            nn.Linear(hidden + node_dim, hidden),
-            nn.LayerNorm(hidden),                         # <- stabilises deep stacks
-            nn.SiLU(),
-            nn.Dropout(dropout),
-            nn.Linear(hidden, node_dim)
-        )
-
-    def forward(self, x, edge_index, edge_attr):
-        # pre-transform edge attributes
-        self.edge_attr = self.edge_mlp(edge_attr)         # (E,hidden)
-        return self.propagate(edge_index, x=x)
-
-    def message(self, x_j):
-        # x_j (E, node_dim)  ⊕  edge_attr (E, hidden)
-        tmp = torch.cat([x_j, self.edge_attr], dim=1)
-        return self.msg_mlp(tmp)                          # (E, hidden)
-
-    def update(self, aggr_out, x):
-        tmp = torch.cat([aggr_out, x], dim=1)
-        return self.node_mlp(tmp) + x                     # residual
-
-# ---------- 1.2  upgrade GNN ----------
-class eGNN(nn.Module):
-    def __init__(self, node_in=17, hidden=64, edge_in=4, n_layer=4, max_feature_dim=64, dropout=0.15):
-        super().__init__()
-        self.Z_embed = nn.Sequential( nn.Embedding(118, 8), nn.Linear(8, 8) )
-        self.embed = nn.Linear(node_in, hidden)
-        self.layers = nn.ModuleList([eGNNLayer(hidden, edge_in, hidden) for _ in range(n_layer)])
-        self.out = nn.Linear(hidden, 3)
-        self.nmax = max_feature_dim
-
-    def forward(self, data):
-        x, edge_index, edge_attr = data.x, data.edge_index, data.edge_attr
-        Z = x[:, 0].long()
-        geo = x[:, 1:]
-        h = torch.cat([self.Z_embed(Z), geo], dim=1)
-        h = self.embed(h)
-
-        for layer in self.layers:
-            h = layer(h, edge_index, edge_attr) + h
-
-        coord = self.out(h)                                    # (N,3)
-        coord, mask = to_dense_batch(coord, data.batch, max_num_nodes=self.nmax)
-        mask = data.mask.reshape(mask.shape)
-        return coord, mask, None
-
-"""
 Attention GNN
 """
 # ---------- Edge-aware Attention Layer ----------
-class eGNNLayerAttn(MessagePassing):
+class aGNNLayer(MessagePassing):
     def __init__(self, node_dim, edge_dim, hidden, dropout=0.15):
         super().__init__(aggr='add')   # ADD aggregation is sharper than MEAN. ADD aggregation + attention works best
         self.edge_mlp = nn.Sequential(
-            nn.Linear(edge_dim, hidden),
-            nn.SiLU(),
+            nn.Linear(edge_dim, hidden),  nn.SiLU(),
             nn.Dropout(dropout),
-            nn.Linear(hidden, hidden),
-            nn.SiLU()
+            nn.Linear(hidden, hidden),  nn.SiLU()
         )
 
         # --- attention gate ---
         self.att_mlp = nn.Sequential(
-            nn.Linear(2 * node_dim + hidden, hidden // 2),
-            nn.SiLU(),
+            nn.Linear(2 * node_dim + hidden, hidden // 2),  nn.SiLU(),
             nn.Linear(hidden // 2, 1)
         )
 
         # --- message transformation ---
         self.msg_mlp = nn.Sequential(
-            nn.Linear(node_dim + hidden, hidden),
-            nn.SiLU(),
+            nn.Linear(node_dim + hidden, hidden),  nn.SiLU(),
             nn.Dropout(dropout),
             nn.Linear(hidden, hidden)
         )
@@ -174,7 +103,7 @@ class eGNNLayerAttn(MessagePassing):
         )
 
     def forward(self, x, edge_index, edge_attr):
-        edge_attr = self.edge_mlp(edge_attr)
+        edge_attr = self.edge_mlp(edge_attr)  #  (E,hidden)
         return self.propagate(edge_index, x=x, edge_attr=edge_attr)
 
     def message(self, x_i, x_j, edge_attr):
@@ -182,23 +111,22 @@ class eGNNLayerAttn(MessagePassing):
         # compute attention coefficients
         a_input = torch.cat([x_i, x_j, edge_attr], dim=1)
         att = self.att_mlp(a_input)               # (E,1)
-        att = torch.softmax(att, dim=0)           # softmax across all edges (global)
+        #att = softmax( att + 5*edge_attr[:,2], dim=0)   # weighted by reactive ij
         # optional: normalize per target node later
-
         msg_in = torch.cat([x_j, edge_attr], dim=1)
         msg = self.msg_mlp(msg_in) * att          # weight messages
         return msg
 
     def update(self, aggr_out, x):
-        tmp = torch.cat([aggr_out, x], dim=1)
-        return self.node_mlp(tmp) + x       # residual
+        inp = torch.cat([aggr_out, x], dim=1)
+        return self.node_mlp(inp) + x       # residual
     
 class aGNN(nn.Module):
-    def __init__(self, node_in=17, hidden=64, edge_in=4, n_layer=4, max_feature_dim=64, dropout=0.15):
+    def __init__(self, node_in=11, hidden=64, edge_in=10, n_layer=3, max_feature_dim=64, dropout=0.15):
         super().__init__()
-        self.Z_embed = nn.Sequential(nn.Embedding(118, 8), nn.Linear(8, 8))
+        self.Z_embed = nn.Sequential(nn.Embedding(118, 8), nn.Linear(8, 4))
         self.embed = nn.Linear(node_in, hidden)
-        self.layers = nn.ModuleList([eGNNLayerAttn(hidden, edge_in, hidden, dropout) for _ in range(n_layer)])
+        self.layers = nn.ModuleList([aGNNLayer(hidden, edge_in, hidden, dropout) for _ in range(n_layer)])
         self.out = nn.Linear(hidden, 3)
         self.nmax = max_feature_dim
 
@@ -215,6 +143,7 @@ class aGNN(nn.Module):
         coord = self.out(h)
         coord, mask = to_dense_batch(coord, data.batch, max_num_nodes=self.nmax)
         mask = data.mask.reshape(mask.shape)
+
         return coord, mask, None
     
 
@@ -238,33 +167,36 @@ def clash_penalty(pred, mask, min_sep=0.8, steepness=2):
     return penalty
 
 # ---------- masked loss ----------
-def masked_loss(pred, tgt, mask, batch, x, ener_pred, ener_tgt, energy_ignored=True, lambda_clash=0.0 ):
+def masked_loss(pred, tgt, mask, batch, x, ener_pred, ener_tgt, energy_ignored=True, lambda_clash=0.0, alpha_disp=0.2 ):
     tgt_dense, _ = to_dense_batch(tgt, batch, max_num_nodes=mask.size(1))
-    cent_dense, _ = to_dense_batch(x[:, 1:4], batch, max_num_nodes=mask.size(1)) # The interpolated center of reac and prod Shape (B,Nmax,3)
     
+    #cent_dense, _ = to_dense_batch(x[:, 1:4], batch, max_num_nodes=mask.size(1)) # The interpolated center of reac and prod Shape (B,Nmax,3)
     delta_true = tgt_dense #- cent_dense
     delta_pred = pred #- cent_dense
-    # MAE
-    loss = torch.mean( torch.abs(delta_pred - delta_true), dim=2)  # shape B, Nmax
-    mae_masked = (loss*mask).sum() / mask.sum()   # masked loss in this batch
-    # R Mean Squared Error
-    loss = torch.mean( (delta_pred - delta_true)**2, dim=2)  # shape B, Nmax
-    loss = (loss*mask).sum() / mask.sum()  # MSE
-    rmse_masked = torch.sqrt(loss)
-    # Displacement corrected, weighted RMSE:
-    disp_dense, _ = to_dense_batch(x[:, 4:5], batch, max_num_nodes=mask.size(1))     # The displacement from reac to prod. Shape (B,Nmax,1)
-    w = disp_dense.squeeze(-1)  # convert disp to weighting
-    w = w/(w.mean(dim=1, keepdim=True)+1e-8)
     
-    loss = torch.mean( (delta_pred - delta_true)**2, dim=2)  # shape B, Nmax
-    loss = (w*loss*mask).sum() / mask.sum()  # MSE
-    wrmse_masked = torch.sqrt(loss) 
+    # MAE
+    mae_per_node = torch.mean(torch.abs(delta_pred - delta_true), dim=-1)  # (B,N)
+    mae_masked = (mae_per_node*mask).sum() / mask.sum()   # masked loss in this batch
+    
+    # RMSE
+    mse_per_node = torch.mean((delta_pred - delta_true)**2, dim=-1)  # (B,N)
+    mse_masked = (mse_per_node*mask).sum() / mask.sum()  
+    rmse_masked = torch.sqrt(mse_masked)
+
+    # Displacement corrected, weighted RMSE:
+    disp_dense, _ = to_dense_batch(x[:, 1:2], batch, max_num_nodes=mask.size(1))     # The displacement from reac to prod. Shape (B,Nmax,1)
+    mean_disp = disp_dense.mean(dim=1, keepdim=True) + 1e-8
+    w = 1.0 + alpha_disp * (disp_dense / mean_disp)    # weight = 1 + alpha * disp / mean(disp)
+    
+    mse_w = (w * mse_per_node * mask_dense).sum() / mask_dense.sum()
+    wrmse_masked = torch.sqrt(mse_w)
 
     # Overlap penalty
-    clash = clash_penalty(pred, mask) * lambda_clash
-    mae_masked = mae_masked + clash
-    rmse_masked = rmse_masked + clash
-    wrmse_masked = wrmse_masked + clash
+    if lambda_clash > 0:
+        clash = clash_penalty(pred, mask) * lambda_clash
+        mae_masked = mae_masked + clash
+        rmse_masked = rmse_masked + clash
+        wrmse_masked = wrmse_masked + clash
     
     # Energy term
     #if not energy_ignored:
@@ -283,11 +215,12 @@ def train_epoch(model, loader, optimizer, device, energy_ignored=True):
         pred, mask, pred_ener = model(data)
         loss_mae, loss_rmse, loss_wrmse = masked_loss(pred, data.y, mask, data.batch, data.x, pred_ener, data.y_ener, energy_ignored)
         loss_rmse.backward()
+        nn.utils.clip_grad_norm_(model.parameters(), 5.0)  # stabilizes training and reduces RMSE variance.
         optimizer.step()
-        total_mae += loss_mae.item() * data.num_graphs
-        total_rmse += loss_rmse.item() * data.num_graphs
-        total_wrmse += loss_wrmse * data.num_graphs
-    return total_mae/len(loader.dataset) , total_rmse/len(loader.dataset), total_wrmse/len(loader.dataset)
+        total_mae += loss_mae.item() 
+        total_rmse += loss_rmse.item() 
+        total_wrmse += loss_wrmse.item() 
+    return total_mae/len(loader) , total_rmse/len(loader), total_wrmse/len(loader)
 
 def validate(model, loader, device, energy_ignored=True):
     model.eval()
@@ -297,10 +230,10 @@ def validate(model, loader, device, energy_ignored=True):
             data = data.to(device)
             pred, mask, pred_ener = model(data)
             loss_mae, loss_rmse, loss_wrmse = masked_loss(pred, data.y, mask, data.batch, data.x, pred_ener, data.y_ener, energy_ignored)
-            total_mae += loss_mae.item() * data.num_graphs
-            total_rmse += loss_rmse.item() * data.num_graphs
-            total_wrmse += loss_wrmse * data.num_graphs
-    return total_mae/len(loader.dataset) , total_rmse/len(loader.dataset), total_wrmse/len(loader.dataset)
+            total_mae += loss_mae.item() 
+            total_rmse += loss_rmse.item() 
+            total_wrmse += loss_wrmse.item() 
+    return total_mae/len(loader) , total_rmse/len(loader), total_wrmse/len(loader)
 
 # ---------- split ----------
 from sklearn.model_selection import train_test_split

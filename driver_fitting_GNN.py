@@ -5,7 +5,7 @@ Created on Mon Sep 22 09:57:00 2025
 @author: d2j
 """
 from RANGE_ts.data_feature_editor import Structure_feature
-from RANGE_ts.model_nn import mGNN, eGNN, aGNN, train_epoch, validate, split_data
+from RANGE_ts.model_nn import mGNN, aGNN, train_epoch, validate, split_data
 from RANGE_ts.utility import determine_model_name
 
 import matplotlib.pyplot as plt
@@ -31,8 +31,8 @@ parser = argparse.ArgumentParser()
 parser.add_argument('--feature', type=int, default=64, help='max feature size')
 parser.add_argument('--cutoff_active', type=float, default=5.0,  help='cutoff for active atoms')
 parser.add_argument('--cutoff_graph',  type=float, default=5.0,  help='cutoff for graph neighbor')
-parser.add_argument('--hidden',  type=int, default=128, help='hidden layer size')
-parser.add_argument('--nlayer',  type=int, default=1,  help='Num of layers')
+parser.add_argument('--hidden',  type=int, default=8, help='hidden layer size')
+parser.add_argument('--nlayer',  type=int, default=3,  help='Num of layers')
 parser.add_argument('--force_model',  type=str, default='master_model.pt',  help='Force restart from a model')
 
 args = parser.parse_args()
@@ -58,7 +58,7 @@ print( args )
 
 # ---------------- Data setting part ---------------
 #structure_path='C:/Users/d2j/OneDrive - Oak Ridge National Laboratory/Research_folder/Project_002_Glob_optimizer/Transition_search/Converted_dataset/'
-structure_path = './Converted_dataset/'
+structure_path = '../Converted_dataset/'
 
 data_path1 = 'transition1x_TS/'
 data_path3 = 'oc20neb_TS_IndexCheckedForTS/'
@@ -134,20 +134,18 @@ if current_model_pt is None:
     print("Initialize ML model...")
     best = 1e3
     start_epoch = 1
-    #model = EGNN(node_in=8, hidden=64, edge_in=1, n_layer=3, max_feature_dim=feature_size).to(device)
     model = mGNN(**hp).to(device)
     opt   = torch.optim.AdamW(model.parameters(), lr=lr_start, weight_decay=1e-4) # Consider weight decay (L2 regularization)
-    sched = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, patience=20, factor=0.5)
+    sched = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, patience=8, factor=0.3, min_lr=1e-6)
 else:  # Restart training 
     print(f"Reload ML model from {current_model_pt}...")
     ckpt = torch.load(current_model_pt, map_location=device)
     model = mGNN(**ckpt["hp"]).to(device)
     model.load_state_dict( ckpt["model_state"] )
-    #model.load_state_dict(torch.load(checkpoint, map_location=device))
     model.eval()
 
     opt   = torch.optim.AdamW(model.parameters(), lr=lr_start, weight_decay=1e-4)
-    sched = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, patience=20, factor=0.5)
+    sched = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, patience=8, factor=0.3, min_lr=1e-6) 
     opt.load_state_dict(ckpt["optimizer_state"])
     sched.load_state_dict(ckpt["scheduler_state"])
 
@@ -170,16 +168,19 @@ print(f"Total num of parameters: {total_num_para}")
 print( f'Start training using {device} ... Model will be saved to {model_pt}' )
 performance_track = []
 patience = 0 # early stop counter
+
 for epoch in range(start_epoch, max_epochs + 1):
-    tr_loss_mae, tr_loss_rmse, tr_loss_wrmse = train_epoch(model, train_loader, opt, device)
-    vl_loss_mae, vl_loss_rmse, vl_loss_wrmse = validate(model, val_loader, device)                        
-    target_loss = vl_loss_rmse
+    tr_mae, tr_rmse, tr_wrmse = train_epoch(model, train_loader, opt, device)
+    vl_mae, vl_rmse, vl_wrmse = validate(model, val_loader, device)                        
+    target_loss = vl_rmse
     sched.step( target_loss )
-    print(f"Epoch's train&val MAE/RMSE/WRMSE(Å): {epoch:03d} | {tr_loss_mae:.5f}, {vl_loss_mae:.5f} | {tr_loss_rmse:.5f} {vl_loss_rmse:.5f} | {tr_loss_wrmse:.5f} {vl_loss_wrmse:.5f}")
-    performance_track.append( [ epoch, tr_loss_mae, vl_loss_mae, tr_loss_rmse, vl_loss_rmse, tr_loss_wrmse.cpu().detach().numpy(), vl_loss_wrmse.cpu().detach().numpy() ] )
+    
+    print(f"Epoch {epoch:03d} | "
+          f"train&val MAE/RMSE/WRMSE(Å):  {tr_mae:.5f}, {vl_mae:.5f} | {tr_rmse:.5f} {vl_rmse:.5f} | {tr_wrmse:.5f} {vl_wrmse:.5f}")
+    performance_track.append( [ epoch, tr_mae, vl_mae, tr_rmse, vl_rmse, tr_wrmse, vl_wrmse ] )
+    
     if target_loss < best:
         best = target_loss
-        torch.save(model.state_dict(), model_pt)
         torch.save( {"epoch": epoch, "optimizer_state": opt.state_dict(), "scheduler_state": sched.state_dict(),
                      "best_loss": best, "hp": hp, "model_state": model.state_dict() }, model_pt)
         patience = 0
@@ -187,13 +188,14 @@ for epoch in range(start_epoch, max_epochs + 1):
         patience += 1
         if patience>30:
             print('Early stop due to no improvement')
-            break    
+            break  
 print("Best val MAE/RMSE (Å):", best)
 
 # ---------- test ----------
 #model.load_state_dict(torch.load(model_pt))
 test_mae, test_rmse, test_wrmse = validate(model, test_loader, device)                      
 print(f"Test MAE/RMSE/WRMSE (Å): {test_mae:.5f} {test_rmse:.5f} {test_wrmse:.5f}")
+
 """
 # Plot results
 fig, axs = plt.subplots(1,3,figsize=(9,2.5),tight_layout=True)
