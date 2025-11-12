@@ -275,11 +275,9 @@ class Structure_feature:
         pos2_tensor = torch.tensor(pos2, dtype=torch.float)
         
         center = (pos1_tensor + pos2_tensor)*0.5
-        pos1_centered = pos1_tensor - center
-        pos2_centered = pos2_tensor - center
         
         # ---- node features ----
-        disp = pos2_tensor - pos1_centered  # (N,3)
+        disp = pos2_tensor - pos1_tensor  # (N,3)
         disp_length = torch.norm(disp, dim=1, keepdim=True)    # (N,1)
         
         pdist1 = torch.cdist(pos1_tensor[None], pos1_tensor[None], p=2).squeeze(0)
@@ -291,10 +289,9 @@ class Structure_feature:
         
         # a shape of (Feature_size, X)
         x = torch.cat([ torch.tensor(Z[:,None], dtype=torch.float),
-                        disp_length,
-                        disp,
-                        pos1_centered,
-                        cn1, cn2, cn_diff
+                        center, pos1_tensor - center,
+                        #disp_length, disp, pos1_tensor,
+                        #cn1, cn2, cn_diff
         ], dim=1)
         
 
@@ -311,8 +308,7 @@ class Structure_feature:
         
         breaking = ((pdist1 < 1.8) & (pdist2 > 2.2))[edge_mask].float().unsqueeze(-1)
         forming  = ((pdist1 > 2.2) & (pdist2 < 1.8))[edge_mask].float().unsqueeze(-1)
-        print( forming.shape )
-        edge_attr4 = torch.where(breaking + forming > 0, 1.0, 0.0).unsqueeze(-1)  # (E,1), bond breaking/formation flag
+        edge_attr4 = breaking + forming  # (E,1), bond breaking/formation flag
         
         # Directional vector
         u1 = pos1_tensor[edge_index[0]] - pos1_tensor[edge_index[1]] # (E,3)
@@ -322,9 +318,8 @@ class Structure_feature:
         u1 = u1 / du1
         u2 = u2 / du2 
         
-        print( edge_attr1.shape, edge_attr2.shape, edge_attr3.shape, edge_attr4.shape, u1.shape, u2.shape )
-        
-        edge_attr = torch.cat([edge_attr1, edge_attr2, edge_attr3, u1, u2], dim=1)   # (E,?)
+        #edge_attr = torch.cat([edge_attr1, edge_attr2, edge_attr3, edge_attr4, u1, u2], dim=1)   # (E,?)
+        edge_attr = edge_attr3
 
         
         # ---- build batch vector (every node in this sample = 0) ----
@@ -335,7 +330,7 @@ class Structure_feature:
         # For prediction, this is ignored. For training, this gets the target
         if ts is not None:
             tgt, _, _    = self.pad_or_truncate(ts)
-            tgt =  torch.tensor(tgt, dtype=torch.float) - center  # like delta-learning. We implement this later.
+            tgt =  torch.tensor(tgt, dtype=torch.float) - pos1_tensor  # like delta-learning. We implement this later.
         else:
             tgt = None
             
@@ -343,29 +338,13 @@ class Structure_feature:
                     edge_index = edge_index,
                     edge_attr = edge_attr,
                     y = tgt,
+                    #pos = center.mean(axis=0),
                     mask = torch.tensor(mask, dtype=torch.bool),
                     batch = batch,
                     x_ener = torch.tensor([0,0], dtype=torch.float),  # For future use
                     y_ener = torch.tensor(0, dtype=torch.float),  # For future use
                     )
         return  data
-    
-    """    
-    # 1.2 atom to image
-    def atoms_to_image(self, reac, prod, ts=None, cutoff=5):
-        pos1, Z, mask = self.pad_or_truncate(reac)
-        pos2, _, _    = self.pad_or_truncate(prod)
-        cent = (pos1 + pos2) / 2
-        n_real = int(mask.sum())                              # number of real atoms 
-        # The distance vectors
-        pos = torch.tensor(pos1, dtype=torch.float)
-        pdist = torch.cdist(pos[None], pos[None], p=2).squeeze(0)
-        dist_mask = pdist <= cutoff
-       # weight  = np.exp(-dist_2d**2 / (2 * sigma**2))  # Gaussian weight
-        if ts is not None:
-            tgt, _, _    = self.pad_or_truncate(ts)
-            tgt = tgt - cent  # delta-learning
-    """
     
     # 2.1 Generate dataset
     def generate_dataset_representation(self, method=1, if_rp_swap_included=True):

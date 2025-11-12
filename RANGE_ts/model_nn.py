@@ -9,7 +9,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch_geometric.nn import MessagePassing
-from torch_geometric.utils import to_dense_batch, softmax   # only for final reshape
+from torch_geometric.utils import to_dense_batch, softmax, scatter 
 
 
 """
@@ -23,8 +23,9 @@ class mGNNLayer(MessagePassing):
             nn.Linear(edge_dim + node_dim, hidden), nn.SiLU(),
             nn.Dropout(dropout),             # regularize message computation
             nn.Linear(hidden, hidden), nn.SiLU(),
-            #nn.Dropout(dropout),  # only on scalar node features
+            nn.Dropout(dropout),  # only on scalar node features
             )
+        #self.norm = nn.LayerNorm(node_dim)
         self.node_mlp = nn.Sequential(
             nn.Linear(hidden + node_dim, hidden), nn.SiLU(),
             nn.Dropout(dropout),       # regularize node update
@@ -32,7 +33,8 @@ class mGNNLayer(MessagePassing):
             )
 
     def forward(self, x, edge_index, edge_attr):
-        return self.propagate(edge_index, x=x, edge_attr=edge_attr)
+        x_norm = x #self.norm(x)  # pre-norm for stability
+        return self.propagate(edge_index, x=x_norm, edge_attr=edge_attr)
 
     def message(self, x_j, edge_attr):
         inp = torch.cat([x_j, edge_attr], dim=-1)
@@ -40,11 +42,11 @@ class mGNNLayer(MessagePassing):
 
     def update(self, aggr_out, x):
         inp = torch.cat([aggr_out, x], dim=-1)
-        return self.node_mlp(inp)
+        return self.node_mlp(inp) + x
 
 # ---------- model ----------
 class mGNN(nn.Module):
-    def __init__(self, node_in=9, hidden=64, edge_in=1, n_layer=3, max_feature_dim=64):
+    def __init__(self, node_in=7, hidden=64, edge_in=1, n_layer=3, max_feature_dim=64):
         super().__init__()
         self.embed = nn.Linear(node_in, hidden)  # Input layer
         self.layers = nn.ModuleList([mGNNLayer(hidden, edge_in, hidden) for _ in range(n_layer)])
@@ -74,6 +76,8 @@ Attention GNN
 class aGNNLayer(MessagePassing):
     def __init__(self, node_dim, edge_dim, hidden, dropout=0.15):
         super().__init__(aggr='add')   # ADD aggregation is sharper than MEAN. ADD aggregation + attention works best
+
+        # --- edge encoding ---
         self.edge_mlp = nn.Sequential(
             nn.Linear(edge_dim, hidden),  nn.SiLU(),
             nn.Dropout(dropout),
@@ -84,6 +88,13 @@ class aGNNLayer(MessagePassing):
         self.att_mlp = nn.Sequential(
             nn.Linear(2 * node_dim + hidden, hidden // 2),  nn.SiLU(),
             nn.Linear(hidden // 2, 1)
+        )
+
+        # --- edge gating ---
+        self.gate_mlp = nn.Sequential(
+            nn.Linear(hidden, hidden // 2), nn.SiLU(),
+            nn.Linear(hidden // 2, 1),
+            nn.Sigmoid()
         )
 
         # --- message transformation ---
@@ -106,15 +117,16 @@ class aGNNLayer(MessagePassing):
         edge_attr = self.edge_mlp(edge_attr)  #  (E,hidden)
         return self.propagate(edge_index, x=x, edge_attr=edge_attr)
 
-    def message(self, x_i, x_j, edge_attr):
+    def message(self, x_i, x_j, edge_index, edge_attr):
         # x_i: target node, x_j: source node
         # compute attention coefficients
-        a_input = torch.cat([x_i, x_j, edge_attr], dim=1)
-        att = self.att_mlp(a_input)               # (E,1)
-        #att = softmax( att + 5*edge_attr[:,2], dim=0)   # weighted by reactive ij
-        # optional: normalize per target node later
-        msg_in = torch.cat([x_j, edge_attr], dim=1)
-        msg = self.msg_mlp(msg_in) * att          # weight messages
+        att_in = torch.cat([x_i, x_j, edge_attr], dim=1)
+        att = self.att_mlp(att_in)               # (E,1)
+        att = softmax( att, edge_index[1], dim=0)   #  normalize attention per target node
+
+        gate = self.gate_mlp(edge_attr)
+        msg_in = torch.cat([x_j, edge_attr], dim=1) # message input
+        msg = self.msg_mlp(msg_in) * att * gate          # weight messages
         return msg
 
     def update(self, aggr_out, x):
@@ -122,8 +134,9 @@ class aGNNLayer(MessagePassing):
         return self.node_mlp(inp) + x       # residual
     
 class aGNN(nn.Module):
-    def __init__(self, node_in=11, hidden=64, edge_in=10, n_layer=3, max_feature_dim=64, dropout=0.15):
+    def __init__(self, node_in=14, hidden=64, edge_in=9, n_layer=3, max_feature_dim=64, dropout=0.15):
         super().__init__()
+
         self.Z_embed = nn.Sequential(nn.Embedding(118, 8), nn.Linear(8, 4))
         self.embed = nn.Linear(node_in, hidden)
         self.layers = nn.ModuleList([aGNNLayer(hidden, edge_in, hidden, dropout) for _ in range(n_layer)])
@@ -132,6 +145,7 @@ class aGNN(nn.Module):
 
     def forward(self, data):
         x, edge_index, edge_attr = data.x, data.edge_index, data.edge_attr
+
         Z = x[:, 0].long()
         geo = x[:, 1:]
         h = torch.cat([self.Z_embed(Z), geo], dim=1)
@@ -146,6 +160,90 @@ class aGNN(nn.Module):
 
         return coord, mask, None
     
+"""
+Equ GNN
+"""
+# ---------- EGNN Layer ----------
+class eGNNLayer(MessagePassing):
+    def __init__(self, node_dim, edge_dim, hidden, dropout=0.0, aggr='mean'):
+        super().__init__(aggr=aggr)
+        # Edge MLP produces message embedding
+        self.edge_mlp = nn.Sequential(
+            nn.Linear(2*node_dim + 1 + edge_dim, hidden),  nn.SiLU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden, hidden),   nn.SiLU()
+        )
+        # Coord MLP produces scalar weight for equivariant update
+        self.coord_mlp = nn.Linear(hidden, 1, bias=False)
+        # Node update MLP
+        self.node_mlp = nn.Sequential(
+            nn.Linear(node_dim + hidden, hidden),  nn.SiLU(),
+            nn.Linear(hidden, node_dim)
+        )
+
+    def forward(self, h, pos, edge_index, edge_attr=None):
+        if edge_attr is None:
+            edge_attr = torch.zeros((edge_index.size(1), 0), device=h.device)
+        self.edge_attr = edge_attr
+        h_new, dx = self.propagate(edge_index, x=h, pos=pos, edge_attr=edge_attr)
+        h_new = h + self.node_mlp(torch.cat([h, h_new], dim=-1))
+        pos_new = pos + dx
+        return h_new, pos_new
+
+    def message(self, x_i, x_j, pos_i, pos_j, edge_attr):
+        rel = pos_i - pos_j  # relative vector
+        dist2 = (rel**2).sum(dim=-1, keepdim=True)
+        inp = torch.cat([x_i, x_j, dist2, edge_attr], dim=-1)
+        m_ij = self.edge_mlp(inp)
+        w_ij = self.coord_mlp(m_ij)
+        dx = rel * w_ij
+        return m_ij, dx
+
+    def aggregate(self, inputs, index, dim_size=None):
+        m_ij, dx = inputs
+        if self.aggr == 'mean':
+            m_aggr = scatter(m_ij, index, dim=0, dim_size=dim_size, reduce='mean')
+            dx_aggr = scatter(dx, index, dim=0, dim_size=dim_size, reduce='mean')
+        elif self.aggr == 'add':
+            m_aggr = scatter(m_ij, index, dim=0, dim_size=dim_size, reduce='sum')
+            dx_aggr = scatter(dx, index, dim=0, dim_size=dim_size, reduce='sum')
+        else:
+            raise ValueError(f"Unsupported aggregation {self.aggr}")
+        return m_aggr, dx_aggr
+
+# --------------------- EGNN Model ---------------------
+class eGNN(nn.Module):
+    def __init__(self, node_in=11, hidden=64, edge_in=9, n_layer=3, max_feature_dim=64, dropout=0.0):
+        super().__init__()
+        self.nmax = max_feature_dim
+        self.hidden = hidden
+
+        self.Z_emb = nn.Sequential(nn.Embedding(118, 8), nn.Linear(8, 8))   # Atomic number embedding (first column of x)
+        self.input_proj = nn.Linear(node_in - 1 + 8, hidden)    # Input projection (scalar features)
+        self.layers = nn.ModuleList([eGNNLayer(node_dim=hidden, edge_dim=edge_in, hidden=hidden, dropout=dropout) for _ in range(n_layer)])  # Stack of EGNN layers
+        self.out = nn.Linear(hidden, 3)  # Output: delta positions
+
+    def forward(self, data):
+        x, edge_index, edge_attr = data.x, data.edge_index, data.edge_attr
+        pos = data.pos
+
+        # Embed atomic number
+        Z = x[:, 0].long()
+        scalar_rest = x[:, 1:]
+        h = torch.cat([self.Z_emb(Z), scalar_rest], dim=-1)
+        h = self.input_proj(h)
+
+        # Message passing
+        for layer in self.layers:
+            h, pos = layer(h, pos, edge_index, edge_attr)
+
+        # Predict delta positions
+        coord = self.out(h)
+        coord, mask = to_dense_batch(coord, data.batch, max_num_nodes=self.nmax)
+        mask = data.mask.reshape(mask.shape)
+
+        return coord, mask, None
+
 
 """
 Training parts
@@ -186,9 +284,9 @@ def masked_loss(pred, tgt, mask, batch, x, ener_pred, ener_tgt, energy_ignored=T
     # Displacement corrected, weighted RMSE:
     disp_dense, _ = to_dense_batch(x[:, 1:2], batch, max_num_nodes=mask.size(1))     # The displacement from reac to prod. Shape (B,Nmax,1)
     mean_disp = disp_dense.mean(dim=1, keepdim=True) + 1e-8
-    w = 1.0 + alpha_disp * (disp_dense / mean_disp)    # weight = 1 + alpha * disp / mean(disp)
+    w = 1.0 #+ alpha_disp * (disp_dense / mean_disp)    # weight = 1 + alpha * disp / mean(disp)
     
-    mse_w = (w * mse_per_node * mask_dense).sum() / mask_dense.sum()
+    mse_w = (w * mse_per_node * mask).sum() / mask.sum()
     wrmse_masked = torch.sqrt(mse_w)
 
     # Overlap penalty

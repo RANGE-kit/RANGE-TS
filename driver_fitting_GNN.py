@@ -5,7 +5,7 @@ Created on Mon Sep 22 09:57:00 2025
 @author: d2j
 """
 from RANGE_ts.data_feature_editor import Structure_feature
-from RANGE_ts.model_nn import mGNN, aGNN, train_epoch, validate, split_data
+from RANGE_ts.model_nn import mGNN, aGNN, eGNN, train_epoch, validate, split_data
 from RANGE_ts.utility import determine_model_name
 
 import matplotlib.pyplot as plt
@@ -29,8 +29,8 @@ os.environ['KMP_DUPLICATE_LIB_OK'] = 'True'
 """
 parser = argparse.ArgumentParser()
 parser.add_argument('--feature', type=int, default=64, help='max feature size')
-parser.add_argument('--cutoff_active', type=float, default=5.0,  help='cutoff for active atoms')
-parser.add_argument('--cutoff_graph',  type=float, default=5.0,  help='cutoff for graph neighbor')
+parser.add_argument('--cutoff_active', type=float, default=3.0,  help='cutoff for active atoms')
+parser.add_argument('--cutoff_graph',  type=float, default=3.0,  help='cutoff for graph neighbor')
 parser.add_argument('--hidden',  type=int, default=8, help='hidden layer size')
 parser.add_argument('--nlayer',  type=int, default=3,  help='Num of layers')
 parser.add_argument('--force_model',  type=str, default='master_model.pt',  help='Force restart from a model')
@@ -45,6 +45,7 @@ cutoff_graph = args.cutoff_graph
 
 if os.path.exists(args.force_model):
     force_restart_model = args.force_model
+    print("Forced restart from master model")
 else:
     force_restart_model = None
 
@@ -57,8 +58,8 @@ print( args )
 """
 
 # ---------------- Data setting part ---------------
-#structure_path='C:/Users/d2j/OneDrive - Oak Ridge National Laboratory/Research_folder/Project_002_Glob_optimizer/Transition_search/Converted_dataset/'
-structure_path = '../Converted_dataset/'
+#structure_path = 'Converted_dataset/'
+structure_path = '/global/cfs/cdirs/m3269/difan/transition_state/RANGE-TS/Converted_dataset/'
 
 data_path1 = 'transition1x_TS/'
 data_path3 = 'oc20neb_TS_IndexCheckedForTS/'
@@ -73,11 +74,11 @@ input_xyz3 = sorted([ os.path.join(input_structure_path3,f) for f in os.listdir(
 input_xyz , name_tag = input_xyz1 , 'trans1x'
 #input_xyz , name_tag = input_xyz3 , 'oc20neb'
 #input_xyz , name_tag = [input_xyz1, input_xyz3] , 'bothset'
-#input_xyz = input_xyz[:200]
+#input_xyz = input_xyz[:100]
 
 # ---------------- Feature part ---------------
 name_tag = name_tag + f'f{feature_size}-Ra{cutoff_active}'
-output_data_path = 'Saved_feature-' +name_tag+ '.pkl'
+output_data_path = '../Saved_feature-' +name_tag+ '.pkl'
 #output_data_path = 'Saved_feature-oc20neb.pkl'
 #feature_size = 64
 
@@ -109,7 +110,7 @@ else:
 hp = {"hidden": hidden_layer_size, "n_layer": n_layer, "max_feature_dim": feature_size}
 lr_start = 1e-3
 batch_size = 128
-max_epochs = 600
+max_epochs = 800
 
 model_pt_header = f"best_egnn-{name_tag}"
 current_model_pt, model_pt = determine_model_name(model_pt_header, ignore_existing=False)
@@ -130,21 +131,23 @@ if force_restart_model is not None:
     model_pt = 'next-'+force_restart_model
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+nn_GNN = mGNN
+weight_decay = 1e-6
 if current_model_pt is None:
     print("Initialize ML model...")
     best = 1e3
     start_epoch = 1
-    model = mGNN(**hp).to(device)
-    opt   = torch.optim.AdamW(model.parameters(), lr=lr_start, weight_decay=1e-4) # Consider weight decay (L2 regularization)
+    model = nn_GNN(**hp).to(device)
+    opt   = torch.optim.AdamW(model.parameters(), lr=lr_start, weight_decay=weight_decay) # Consider weight decay (L2 regularization)
     sched = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, patience=8, factor=0.3, min_lr=1e-6)
 else:  # Restart training 
     print(f"Reload ML model from {current_model_pt}...")
     ckpt = torch.load(current_model_pt, map_location=device)
-    model = mGNN(**ckpt["hp"]).to(device)
+    model = nn_GNN(**ckpt["hp"]).to(device)
     model.load_state_dict( ckpt["model_state"] )
     model.eval()
 
-    opt   = torch.optim.AdamW(model.parameters(), lr=lr_start, weight_decay=1e-4)
+    opt   = torch.optim.AdamW(model.parameters(), lr=lr_start, weight_decay=weight_decay)
     sched = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, patience=8, factor=0.3, min_lr=1e-6) 
     opt.load_state_dict(ckpt["optimizer_state"])
     sched.load_state_dict(ckpt["scheduler_state"])
