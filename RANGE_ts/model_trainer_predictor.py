@@ -1,0 +1,482 @@
+# -*- coding: utf-8 -*-
+"""
+Created on Mon Sep 22 09:57:00 2025
+
+@author: d2j
+"""
+from RANGE_ts.data_feature_editor import Structure_feature
+from RANGE_ts.model_nn import mGNN, aGNN, eGNN, train_epoch, validate, split_data
+from RANGE_ts.utility import determine_model_name
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pickle
+import itertools
+import argparse
+
+import torch
+from torch.utils.data import Dataset #, DataLoader
+from torch_geometric.loader import DataLoader  
+
+from ase.io import read, write
+
+import os
+os.environ['KMP_DUPLICATE_LIB_OK'] = 'True'
+
+
+class GNNtrainer:
+    def __init__(self, args, data_file_list, data_tag):
+        self.args = args
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        
+        # Settings from args
+        self.feature_size = args.feature
+        self.hidden_layer_size = args.hidden
+        self.n_layer = args.nlayer
+        self.cutoff_active = args.cutoff_active
+        self.cutoff_graph = args.cutoff_graph
+        
+        self.hp = {"hidden": self.hidden_layer_size, "n_layer": self.n_layer, "max_feature_dim": self.feature_size}
+        
+            
+        # Data input/output setting
+        self.data_file_list = data_file_list
+        self.data_tag = data_tag + f'-f{self.feature_size}-Ra{self.cutoff_active}'
+        self.output_data_path = '../Saved_feature-' +self.data_tag+ '.pkl'
+        
+        # Model setting
+        self.lr_start = 1e-3
+        self.batch_size = 128
+        self.max_epochs = 800
+        self.weight_decay = 1e-6
+        
+        model_pt_header = f"best_gnn-{self.data_tag}-Rg{self.cutoff_graph}-nsize{self.n_layer}-hsize{self.hidden_layer_size}"
+        self.current_model_pt, self.model_pt = determine_model_name(model_pt_header, ignore_existing=False)
+        # Force build the model from scratch or previous checkpoint
+        if os.path.exists(args.force_model):
+            self.current_model_pt = args.force_model
+            self.model_pt = 'next-'+args.force_model
+            print("Forced restart from master model")
+        
+    # data pre-process and loader
+    def prepare_data(self):
+        # Initialize feature from scratch and save/update feature instance
+        if not os.path.exists(self.output_data_path):
+            print('Initializing feature process...')
+            struct_feat = Structure_feature(max_feature_dim=self.feature_size, 
+                                            cutoff_active_atoms=self.cutoff_active, cutoff_graph_neighbor=self.cutoff_graph)
+            struct_feat.load_trajectories(self.data_file_list)        # load traj
+            struct_feat.compute_feature_lists(move_thr=0.2) # compute manipulation info
+            struct_feat.generate_active_traj(output_data_path=None)  # generate represetative traj (active traj)
+            struct_feat.generate_dataset_representation(if_rp_swap_included=False)   # generate representation (e.g. graph)
+            # Write to file for re-use
+            with open(self.output_data_path, "wb") as f1:
+                pickle.dump(struct_feat, f1)
+        else:
+            # Or load feature 
+            print('Laoding feature process...')
+            with open(self.output_data_path, "rb") as f1:
+                struct_feat = pickle.load(f1) 
+        self.struct_feat = struct_feat
+        
+        # Split data
+        input_data = struct_feat.trajectory_features
+        print('Total data size: ', len(input_data) )
+        data_splits = split_data( input_data, test_size=0.2, val_size=0.2, seed=42, input_format=self.data_file_list )
+        
+        self.train_loader = DataLoader(data_splits['train_data'], batch_size=self.batch_size, shuffle=True)#, drop_last=True)
+        self.val_loader   = DataLoader(data_splits['val_data'],   batch_size=self.batch_size, shuffle=True)
+        self.test_loader  = DataLoader(data_splits['test_data'],  batch_size=self.batch_size, shuffle=True)
+        
+    # Model builder or loader
+    def prepare_model(self):
+        nn_GNN = mGNN
+        if self.current_model_pt is None:
+            print("Initialize ML model...")
+            self.best = 1e3
+            self.start_epoch = 1
+            self.model = nn_GNN(**self.hp).to(self.device)
+            self.opt = torch.optim.AdamW(self.model.parameters(), lr=self.lr_start, weight_decay=self.weight_decay) # Consider weight decay (L2 regularization)
+            self.sched = torch.optim.lr_scheduler.ReduceLROnPlateau(self.opt, patience=8, factor=0.3, min_lr=1e-6)
+        else:  # Restart training 
+            print(f"Reload ML model from {self.current_model_pt}...")
+            ckpt = torch.load(self.current_model_pt, map_location=self.device)
+            self.model = nn_GNN(**ckpt["hp"]).to(self.device)
+            self.model.load_state_dict( ckpt["model_state"] )
+            self.model.eval()
+
+            self.opt = torch.optim.AdamW(self.model.parameters(), lr=self.lr_start, weight_decay=self.weight_decay) # Consider weight decay (L2 regularization)
+            self.sched = torch.optim.lr_scheduler.ReduceLROnPlateau(self.opt, patience=8, factor=0.3, min_lr=1e-6)
+            self.opt.load_state_dict(ckpt["optimizer_state"])
+            self.sched.load_state_dict(ckpt["scheduler_state"])
+
+            self.start_epoch = ckpt["epoch"] + 1
+            self.best = ckpt["best_loss"]
+                
+        # Know the model
+        print('Model information: ')
+        total_num_para = 0
+        for name, param in self.model.named_parameters():
+            if param.requires_grad:
+                print(f"{name:40s} {param.numel():,}")
+                total_num_para += param.numel()
+        print(f"Total num of parameters: {total_num_para}")
+        
+    # train model
+    def train_model(self, if_plot_lr=False):
+        print( f'Start training using {self.device} ... Model will be saved to {self.model_pt}' )
+        performance_track = []
+        patience = 0 # early stop counter
+        
+        for epoch in range(self.start_epoch, self.max_epochs + 1):
+            tr_mae, tr_rmse, tr_wrmse = train_epoch(self.model, self.train_loader, self.opt, self.device)
+            vl_mae, vl_rmse, vl_wrmse = validate(self.model, self.val_loader, self.device)                        
+            target_loss = vl_rmse
+            self.sched.step( target_loss )
+            
+            print(f"Epoch {epoch:03d} | "
+                  f"train&val MAE/RMSE/WRMSE(Å):  {tr_mae:.5f}, {vl_mae:.5f} | {tr_rmse:.5f} {vl_rmse:.5f} | {tr_wrmse:.5f} {vl_wrmse:.5f}")
+            performance_track.append( [ epoch, tr_mae, vl_mae, tr_rmse, vl_rmse, tr_wrmse, vl_wrmse ] )
+            
+            if target_loss < self.best:
+                self.best = target_loss
+                torch.save( {"epoch": epoch, "optimizer_state": self.opt.state_dict(), "scheduler_state": self.sched.state_dict(),
+                             "best_loss": self.best, "hp": self.hp, "model_state": self.model.state_dict() }, self.model_pt)
+                patience = 0
+            else:
+                patience += 1
+                if patience>30:
+                    print('Early stop due to no improvement')
+                    break  
+        print("Best val MAE/RMSE (Å):", self.best)
+        
+        with open('lc-'+self.model_pt[:-3]+'.log', 'w') as f1:
+            f1.write("epoch, train MAE (Å), val MAE (Å), train RMSE (Å), val RMSE (Å) \n")
+            for t in performance_track:
+                f1.write( f"{t[0]:03d}   {t[1]:.5f}   {t[2]:.5f}   {t[3]:.5f}   {t[4]:.5f} \n" )
+                
+        if if_plot_lr:
+            # Plot results
+            fig, axs = plt.subplots(1,3,figsize=(9,2.5),tight_layout=True)
+            #len_active = [len(a) for a in struct_feat.active_lists]
+            #hist,edge = np.histogram(len_active, bins=50)
+            #edge = (edge[1:]+edge[:-1])/2
+            #axs[0].plot( edge, hist )
+            data = np.transpose(performance_track)
+            axs[0].plot( data[0], data[1], color='r')
+            axs[0].plot( data[0], data[2], color='g')
+            #axs[0].plot( [data[0][0],data[0][-1]], [test_mae,test_mae], color='b')
+
+            axs[1].plot( data[0], data[1], color='r')
+            axs[1].plot( data[0], data[2], color='g')
+            #axs[1].plot( [data[0][0],data[0][-1]], [test_mae,test_mae], color='b')
+            #axs[1].set_ylim( test_mae*0.8, test_mae*1.2 )
+
+            axs[2].plot( data[0], data[3], color='r')
+            axs[2].plot( data[0], data[4], color='g')
+            #axs[2].plot( [data[0][0],data[0][-1]], [test_rmse,test_rmse], color='b')
+            #axs[2].set_ylim( test_rmse*0.8, test_rmse*1.2 )
+
+            plt.savefig( 'lc-'+self.model_pt[:-3]+'.png', dpi=200 )
+            plt.show()
+            
+    def test_model(self):
+        test_mae, test_rmse, test_wrmse = validate(self.model, self.test_loader, self.device)                      
+        print(f"Test MAE/RMSE/WRMSE (Å): {test_mae:.5f} {test_rmse:.5f} {test_wrmse:.5f}")
+        
+
+class GNNpredictor:
+    def __init__(self, args):
+        self.args = args
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        
+        # Settings from args
+        self.feature_size = args.feature
+        self.current_model_pt = args.model
+        self.cutoff_active = args.cutoff_active
+        self.cutoff_graph = args.cutoff_graph
+        self.if_swap_rp = args.swap_rp=='on'
+        
+        #self.data_file_list = data_file_list
+        #self.data_tag = data_tag + f'-f{self.feature_size}-Ra{self.cutoff_active}'
+        
+        self.log_file = []  # everything to be logged is added here
+        
+        # Feature generation ready
+        self.struct_feat = Structure_feature(max_feature_dim=self.feature_size, 
+                                        cutoff_active_atoms=self.cutoff_active, cutoff_graph_neighbor=self.cutoff_graph)
+        # Find trained model
+        self.current_model_pts = None
+        if isinstance(self.current_model_pt, list):# ensemble model approach: a  list of models
+            self.current_model_pts = [m for m in self.current_model_pt]
+        elif os.path.exists(self.current_model_pt): # The exact path to model
+            pass
+        else:
+            self.current_model_pt = [ f for f in os.listdir('./') if '.pt' in f ] # Current path has a pt file
+            if len(self.current_model_pt)==1:
+                self.current_model_pt = self.current_model_pt[0]
+            else:
+                raise ValueError(f'Model path {self.current_model_pt} is invalid')
+    
+    # Load the trained model
+    def load_model(self):
+        print(f"Read ML model from {self.current_model_pt}...")
+        nn_GNN = mGNN
+        ckpt = torch.load(self.current_model_pt, map_location=self.device)
+        self.model = nn_GNN(**ckpt["hp"]).to(self.device)
+        self.model.load_state_dict( ckpt["model_state"] )
+        self.model.eval()
+
+        print('Model information: ')
+        
+        total_num_para = 0
+        for name, param in self.model.named_parameters():
+            if param.requires_grad:
+                print(f"{name:40s} {param.numel():,}")
+                self.log_file.append( f"{name:40s} {param.numel():,}"+"\n" )
+                total_num_para += param.numel()
+        print(f"Total num of parameters: {total_num_para}")
+        self.log_file.append( f"Total num of parameters: {total_num_para} \n" )
+        
+    def load_models(self):
+        self.models = []
+        for pt in self.current_model_pts:
+            self.current_model_pt = pt
+            self.load_model()
+            self.models.append( self.model )
+        
+    # Load the data to be computed
+    def load_data(self, data_file_list, data_tag, mode='dataset'):
+        if mode=='dataset': # From dataset used in training, to verify things
+            self.data_splits = split_data( data_file_list, test_size=0.2, val_size=0.2, seed=42, input_format=data_file_list ) # contains file name
+            self.data_mode = 0
+        elif mode=='new':  # From a new data: a list of file name (path)
+            self.data_splits = dict(all_data=data_file_list)
+            self.data_mode = 1
+            
+        self.output_db_header = f"output_{data_tag}_"
+        if self.if_swap_rp:
+            self.output_db_header += "RPswaped_"
+            
+    # Compute from file name/path
+    def predict_ts(self, input_reac, input_prod, input_ts_true=None ):
+        # Data preparation
+        active_reac, active_prod, active, center, R, t = self.struct_feat.generate_active_double_ends(input_reac,input_prod) # preprocess
+        data = self.struct_feat.generate_single_representation(active_reac, active_prod) # to graph feature
+        n_real = int(data.mask.sum())     # remove padding → (n_real, 3)
+        # The forward pass of ML
+        with torch.no_grad():
+            d = data.to(self.device)
+            pred_coord_dense, _ , pred_ener = self.model(d)       # (1, feature_size, 3)
+            pred_pos = pred_coord_dense[0, :n_real].cpu().numpy()        # The read atoms in the output (delta to active reac/prod center)
+            
+        # Make the TS structure
+        active_ts = active_reac.copy()
+        # Interpolation of reac and product should be added, if needed
+        active_ts.positions = pred_pos + (active_reac.positions + active_prod.positions)/2    # The real coord of active TS 
+        ts = self.struct_feat.reverse_R_and_t(active_ts, R, t)  # Reverse the preprocess for TS structure
+        
+        #  Write TS back in ASE
+        ts_pred = input_reac.copy()    # The original structure system
+        ts_pred.positions = (input_reac.get_positions() + input_prod.get_positions())/2.0 # The center point (interpolation of reac/prod)
+        ts_pred[active].positions = ts.get_positions()   # Update active atom coord
+        
+        # In the active space:
+        if input_ts_true is not None:
+            active_traj_true = self.struct_feat.apply_relative_vectors([input_reac,input_ts_true,input_prod], active, center)  #
+            active_traj_true = [ self.struct_feat.apply_R_and_t(f, R, t) for f in active_traj_true ]  # Final 
+            active_traj_true = active_traj_true[1]  # Only keep TS here
+        else:
+            active_traj_true = None
+            
+        return ts_pred , active, [active_ts, active_traj_true] # the final TS, and the active list of atoms, and the comparison of pred/true active TS
+
+    def make_prediction(self):
+        for typ, data in self.data_splits.items():
+            output_log = self.output_db_header + typ + '.log'
+            output_traj = [ [],[],[],[] ] # Save ts-true and ts-pred to files
+            
+            total_mae, total_rmse, total_dmae = [],[],[]
+            for n, f in enumerate(data):
+                if n%500==0:
+                    print('-->',n)
+                    
+                if self.data_mode == 0:
+                    if not self.if_swap_rp:
+                        reac, ts_true, prod = read(str(f), index=":")
+                    else:
+                        prod, ts_true, reac = read(str(f), index=":")
+                elif self.data_mode == 1:
+                    ts_true = None
+                    if not self.if_swap_rp:
+                        reac, prod = read(str(f), index=":2")
+                    else:
+                        prod, reac = read(str(f), index=":2")
+                    
+                if self.current_model_pts is None:
+                    ts_pred, active_atoms_index, compare_TS  = self.predict_ts(reac, prod, ts_true) 
+                else: # average of predictions
+                    ts_preds, compare_TSs = [],[]
+                    for m in self.models:
+                        self.model = m
+                        ts_pred, active_atoms_index, compare_TS  = self.predict_ts(reac, prod, ts_true) 
+                        ts_preds.append(ts_pred)
+                        compare_TSs.append(compare_TS)
+                    pos1 = np.mean([ at.get_positions() for at in ts_preds ], axis=0 )
+                    pos2 = np.mean([ at[0].get_positions() for at in compare_TSs ], axis=0 )
+                    ts_pred.positions = pos1
+                    compare_TS[0].positions = pos2
+                
+                if self.data_mode == 0:
+                    ts, ts_ref = compare_TS[0], compare_TS[1]  # if we consider the error in active atoms 
+                
+                    error_mae  = np.mean( np.abs(ts.positions - ts_ref.positions) ) 
+                    error_rmse = np.sqrt( np.mean( (ts.positions - ts_ref.positions)**2 ) ) 
+                    total_mae.append( error_mae )
+                    total_rmse.append( error_rmse )
+                    #print( f'Prediction MAE and RMSE: {error_mae:.3f}  {error_rmse:.3f} for system {n}' )
+
+                    # D-MAE
+                    dists_ts = ts.get_all_distances(mic=True)
+                    dists_ts_ref = ts_ref.get_all_distances(mic=True)
+                    error_dmae = np.mean( np.abs(dists_ts - dists_ts_ref) )
+                    total_dmae.append( error_dmae )
+
+                    #   record structures
+                    ts_true.wrap()
+                    ts_pred.wrap()
+                    output_traj[0].append(ts_pred)
+                    output_traj[1].append(ts_true)
+                    
+                elif self.data_mode == 1:
+                    output_traj[0].append(ts_pred)
+                    
+            # Write output
+            write( self.output_db_header+typ+'_ts-pred.xyz',  output_traj[0])
+            if self.data_mode == 0:
+                write( self.output_db_header+typ+'_ts-true.xyz',  output_traj[1])
+
+                with open(output_log, 'w') as f1:
+                    for n in range( len(data) ):
+                        line = f"{n},{total_mae[n]},{total_rmse[n]},{total_dmae[n]}"+"\n"
+                        f1.write( line )
+                
+                print(f"=== Summary of {typ} ===")
+                # Comput: Standard Error of the Mean (SEM)
+                mae_avg  = np.mean(total_mae)
+                rmse_avg = np.mean(total_rmse)
+                dmae_avg = np.mean(total_dmae)
+
+                mae_std_dev  = np.std(total_mae, ddof=1) 
+                rmse_std_dev = np.std(total_rmse, ddof=1)
+                dmae_std_dev = np.std(total_dmae, ddof=1)
+                
+                mae_sem  =  mae_std_dev / np.sqrt(len(total_mae))
+                rmse_sem = rmse_std_dev / np.sqrt(len(total_rmse))
+                dmae_sem = dmae_std_dev / np.sqrt(len(total_dmae))
+
+                print( f'Average:  MAE =  {mae_avg:.3f} +/- {mae_sem:.3f}' )
+                print( f'Average: RMSE = {rmse_avg:.3f} +/- {rmse_sem:.3f}' )
+                print( f'Average: DMAE = {dmae_avg:.3f} +/- {dmae_sem:.3f}' )
+                self.log_file.append( f'Average:  MAE =  {mae_avg:.3f} +/- {mae_sem:.3f} \n' )
+                self.log_file.append( f'Average: RMSE = {rmse_avg:.3f} +/- {rmse_sem:.3f} \n' )
+                self.log_file.append( f'Average: DMAE = {dmae_avg:.3f} +/- {dmae_sem:.3f} \n' )
+            elif self.data_mode == 1:
+                print("Prediction completed")
+    
+    def save_log(self):
+        with open(f'{self.output_db_header}_Model_Info.log','w') as f1:
+            for line in self.log_file:
+                f1.write( line )
+                
+"""
+Spare codes
+"""
+
+"""
+
+# ======= A cross validation 5-FOLD =========
+from sklearn.model_selection import KFold
+
+print('Training via a 5-fold CV...')
+input_data = struct_feat.trajectory_features
+K = 5                                      # 5-fold
+kfold = KFold(n_splits=K, shuffle=True, random_state=42)
+
+fold_maes = []
+for fold, (train_idx, val_idx) in enumerate(kfold.split(input_data), 1):
+    print(f"\n===== FOLD {fold}/{K} =====")
+    # ---- build loaders for this split ----
+    train_loader = DataLoader([input_data[i] for i in train_idx], batch_size=128, shuffle=True, drop_last=True)
+    val_loader   = DataLoader([input_data[i] for i in val_idx],   batch_size=128, shuffle=False)
+
+    # ---- fresh model every fold ----
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    #model = EGNN(node_in=8, hidden=64, edge_in=1, n_layer=3, max_feature_dim=feature_size).to(device)
+    model = EGNN(**hp).to(device)
+    opt   = torch.optim.AdamW(model.parameters(), lr=3e-3, weight_decay=1e-4)
+    sched = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, patience=20, factor=0.5)
+
+    # ---- train / val ----
+    best_val = 1e3
+    for epoch in range(1, max_epochs + 1):                 # 300 epochs per fold
+        tr_loss = train_epoch(model, train_loader, opt, device)
+        vl_loss = validate(model, val_loader, device)
+        sched.step(vl_loss)
+        if epoch % 10 == 0 or vl_loss < best_val: # if improved or every several steps
+            print(f"fold {fold} epoch {epoch:03d} | train {tr_loss:.5f} Å | val {vl_loss:.5f} Å")
+        if vl_loss < best_val:
+            best_val = vl_loss
+            model_pt = f"best_egnn-{name_tag}_fold{fold}.pt"
+            #torch.save(model.state_dict(), model_pt)
+            torch.save( {"epoch": epoch, "optimizer_state": opt.state_dict(), "scheduler_state": sched.state_dict(),
+                         "best_loss": best, "hp": hp, "model_state": model.state_dict() }, model_pt)
+
+    fold_maes.append(best_val)
+    print(f"fold {fold} best val MAE: {best_val:.5f} Å")
+
+# ---------- 5-fold summary ----------
+print("\n===== 5-Fold CV Result =====")
+print(f"Mean MAE : {np.mean(fold_maes):.5f} ± {np.std(fold_maes):.5f} Å")
+print("Per-fold  :", [f"{m:.5f}" for m in fold_maes])
+
+
+
+# ======= hyper-parameter grid =======
+grid = {
+    "hidden": [64, 128],
+    "n_layer": [3],
+    "lr": [1e-3, 3e-3],
+    "wd": [1e-4, 5e-5],
+}
+keys, values = zip(*grid.items())
+combinations = [dict(zip(keys, v)) for v in itertools.product(*values)]
+
+# ---------- sweep ----------
+results = []
+for idx, hp in enumerate(combinations, 1):
+    print(f"\n===== HP combo {idx}/{len(combinations)}  {hp} =====")
+    # ---- fresh model ----
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = EGNN(node_in=8, hidden=hp["hidden"], edge_in=1,
+                 n_layer=hp["n_layer"], max_feature_dim=feature_size).to(device)
+    opt   = torch.optim.AdamW(model.parameters(), lr=hp["lr"], weight_decay=hp["wd"])
+    sched = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, patience=20, factor=0.5)
+
+    # ---- train (short run – 50 epochs is enough for ranking) ----
+    best_val = 1e3
+    for epoch in range(1, 51):
+        tr_loss = train_epoch(model, train_loader, opt, device)
+        vl_loss = validate(model, val_loader, device)
+        sched.step(vl_loss)
+        if vl_loss < best_val:
+            best_val = vl_loss
+    results.append({**hp, "mae": best_val})
+    print(f"combo {idx} best val MAE: {best_val:.5f} Å")
+
+# ---------- ranked table ----------
+results = sorted(results, key=lambda x: x["mae"])
+print("\n===== HYPER-PARAMETER RANKING =====")
+for i, r in enumerate(results, 1):
+    print(f"{i:02d} | MAE {r['mae']:.5f} | hidden {r['hidden']} | layers {r['n_layer']} | lr {r['lr']} | wd {r['wd']}")
+"""

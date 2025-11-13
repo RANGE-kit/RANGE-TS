@@ -330,11 +330,11 @@ class Structure_feature:
         # For prediction, this is ignored. For training, this gets the target
         if ts is not None:
             tgt, _, _    = self.pad_or_truncate(ts)
-            tgt =  torch.tensor(tgt, dtype=torch.float) - pos1_tensor  # like delta-learning. We implement this later.
+            tgt =  torch.tensor(tgt, dtype=torch.float) - center  # like delta-learning. We implement this later.
         else:
             tgt = None
             
-        data = Data(x = torch.tensor(x, dtype=torch.float),
+        data = Data(x = x, ## torch.tensor(x, dtype=torch.float),
                     edge_index = edge_index,
                     edge_attr = edge_attr,
                     y = tgt,
