@@ -9,6 +9,8 @@ Created on Mon Sep 22 09:57:00 2025
 import numpy as np
 import torch
 
+from ase.geometry import find_mic
+
 import os
 
 
@@ -24,6 +26,28 @@ def determine_model_name(model_pt_header, ignore_existing=False):
         next_model = model_pt_header +'-gen'+ str(ind).rjust(3, '0') + '.pt'  
     return current_model , next_model
 
+def structure_average( list_of_structures ):
+    ref_struct = list_of_structures[0].copy()
+    cell = ref_struct.get_cell()
+    
+    # Collect unwrapped positions
+    unwrapped_positions = [ref_struct.get_positions()]
+    prev_positions = unwrapped_positions[0]
+    
+    # Unwrap trajectory using minimum-image convention
+    for s in list_of_structures[1:]:
+        cur = s.get_positions()
+        dr_mic, _ = find_mic(cur - prev_positions, cell, pbc=True)  # Compute minimum‐image displacement to previous frame
+        unwrapped = prev_positions + dr_mic
+        unwrapped_positions.append(unwrapped)
+        prev_positions = unwrapped
+        
+    # Now average unwrapped positions safely
+    avg_positions = np.mean(unwrapped_positions, axis=0)
+    ref_struct.positions = avg_positions
+    
+    ref_struct.wrap()
+    return ref_struct
 
 # ================== Hilbert conversion ======================
 # ---------- 1. flat index ↔ Hilbert 2-D ----------

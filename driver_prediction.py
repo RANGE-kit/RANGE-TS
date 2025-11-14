@@ -22,7 +22,7 @@ parser.add_argument('--feature', type=int, default=64, help='max feature size')
 parser.add_argument('--cutoff_active', type=float, default=3.0,  help='cutoff for active atoms')
 parser.add_argument('--cutoff_graph',  type=float, default=3.0,  help='cutoff for graph neighbor')
 parser.add_argument('--model',   type=str, help='model path', default='best.pt')
-parser.add_argument('--swap_rp', type=str, help='if swap R and P position', default='both') # off, on, both
+parser.add_argument('--swap_rp', type=str, help='if swap R and P position', default='off') # off, on, both
 #args = parser.parse_args( )
 args = parser.parse_args( ['--model', 'best_gnn-trans1x-f64-Ra3.0-AddRPswapped-Rg3.0-nsize1-hsize32-gen000.pt'] )
 print( args )
@@ -41,7 +41,7 @@ input_xyz3 = sorted([ os.path.join(input_structure_path3,f) for f in os.listdir(
 input_xyz , name_tag = input_xyz1 , 'trans1x'
 #input_xyz , name_tag = input_xyz3 , 'oc20neb'
 #input_xyz , name_tag = [input_xyz1, input_xyz3] , 'bothset'
-#input_xyz = input_xyz[:100]
+#input_xyz = input_xyz[:10]
 
 """ --- Prediction  -------- """
 predictor = GNNpredictor(args)

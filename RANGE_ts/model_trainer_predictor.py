@@ -6,7 +6,7 @@ Created on Mon Sep 22 09:57:00 2025
 """
 from RANGE_ts.data_feature_editor import Structure_feature
 from RANGE_ts.model_nn import mGNN, aGNN, eGNN, train_epoch, validate, split_data
-from RANGE_ts.utility import determine_model_name
+from RANGE_ts.utility import determine_model_name, structure_average
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -47,7 +47,7 @@ class GNNtrainer:
         self.lr_start = 1e-3
         self.batch_size = 128
         self.max_epochs = 800
-        self.weight_decay = 1e-6
+        self.weight_decay = 1e-5
         
     # data pre-process and loader
     def prepare_data(self, if_rp_swap_included=False):
@@ -57,7 +57,7 @@ class GNNtrainer:
         
         # Initialize feature from scratch and save/update feature instance
         if not os.path.exists(self.output_data_path):
-            print('Initializing feature process...')
+            print('--> Initializing feature process...')
             struct_feat = Structure_feature(max_feature_dim=self.feature_size, 
                                             cutoff_active_atoms=self.cutoff_active, cutoff_graph_neighbor=self.cutoff_graph)
             struct_feat.load_trajectories(self.data_file_list, if_rp_swap_included=if_rp_swap_included)        # load traj
@@ -69,14 +69,14 @@ class GNNtrainer:
                 pickle.dump(struct_feat, f1)
         else:
             # Or load feature 
-            print('Laoding feature process...')
+            print('--> Laoding feature process...')
             with open(self.output_data_path, "rb") as f1:
                 struct_feat = pickle.load(f1) 
         self.struct_feat = struct_feat
         
         # Split data
         input_data = struct_feat.trajectory_features
-        print('Total data size: ', len(input_data) )
+        print('  Total data size: ', len(input_data) )
         data_splits = split_data( input_data, test_size=0.2, val_size=0.2, seed=42, input_format=self.data_file_list )
         
         self.train_loader = DataLoader(data_splits['train_data'], batch_size=self.batch_size, shuffle=True)#, drop_last=True)
@@ -91,18 +91,18 @@ class GNNtrainer:
         if os.path.exists( self.force_model ):
             self.current_model_pt = self.force_model
             self.model_pt = 'next-'+self.force_model
-            print("Forced restart from master model")
+            print("--> Forced restart from master model")
             
         nn_GNN = mGNN
         if self.current_model_pt is None:
-            print("Initialize ML model...")
+            print("--> Initialize ML model...")
             self.best = 1e3
             self.start_epoch = 1
             self.model = nn_GNN(**self.hp).to(self.device)
             self.opt = torch.optim.AdamW(self.model.parameters(), lr=self.lr_start, weight_decay=self.weight_decay) # Consider weight decay (L2 regularization)
             self.sched = torch.optim.lr_scheduler.ReduceLROnPlateau(self.opt, patience=8, factor=0.3, min_lr=1e-6)
         else:  # Restart training 
-            print(f"Reload ML model from {self.current_model_pt} ")
+            print(f"--> Reload ML model from {self.current_model_pt} ")
             ckpt = torch.load(self.current_model_pt, map_location=self.device)
             self.model = nn_GNN(**ckpt["hp"]).to(self.device)
             self.model.load_state_dict( ckpt["model_state"] )
@@ -117,17 +117,17 @@ class GNNtrainer:
             self.best = ckpt["best_loss"]
                 
         # Know the model
-        print('Model information: ')
+        print('  Model information: ')
         total_num_para = 0
         for name, param in self.model.named_parameters():
             if param.requires_grad:
-                print(f"{name:40s} {param.numel():,}")
+                print(f"  {name:40s} {param.numel():,}")
                 total_num_para += param.numel()
-        print(f"Total num of parameters: {total_num_para}")
+        print(f"  Total num of parameters: {total_num_para}")
         
     # train model
     def train_model(self, if_plot_lr=False):
-        print( f'Start training using {self.device} ... Model will be saved to {self.model_pt}' )
+        print( f'--> Start training using {self.device} ... Model will be saved to {self.model_pt}' )
         performance_track = []
         patience = 0 # early stop counter
         
@@ -151,7 +151,7 @@ class GNNtrainer:
                 if patience>30:
                     print('Early stop due to no improvement')
                     break  
-        print("Best val MAE/RMSE (Å):", self.best)
+        print("Best val MAE or RMSE (Å):", self.best)
         
         with open('lc-'+self.model_pt[:-3]+'.log', 'w') as f1:
             f1.write("epoch, train MAE (Å), val MAE (Å), train RMSE (Å), val RMSE (Å) \n")
@@ -277,13 +277,13 @@ class GNNpredictor:
         # Make the TS structure
         active_ts = active_reac.copy()
         # Interpolation of reac and product should be added, if needed
-        active_ts.positions = pred_pos + (active_reac.positions + active_prod.positions)/2    # The real coord of active TS 
+        active_ts.positions = pred_pos + active_reac.positions #+ active_prod.positions)/2    # The real coord of active TS 
         ts = self.struct_feat.reverse_R_and_t(active_ts, R, t)  # Reverse the preprocess for TS structure
         
         #  Write TS back in ASE
         ts_pred = input_reac.copy()    # The original structure system
         ts_pred.positions = (input_reac.get_positions() + input_prod.get_positions())/2.0 # The center point (interpolation of reac/prod)
-        ts_pred[active].positions = ts.get_positions()   # Update active atom coord
+        ts_pred.positions[active] = ts.get_positions()   # Update active atom coord
         
         # In the active space:
         if input_ts_true is not None:
@@ -304,15 +304,14 @@ class GNNpredictor:
         elif self.swap_rp==2:
             predicted1 = self.compute_ts(reac, prod, ts)
             predicted2 = self.compute_ts(prod, reac, ts)
-            predicted = predicted1.copy()
-            predicted.positions = (predicted1.positions + predicted2.positions )*0.5
+            predicted = structure_average( [predicted1, predicted2] )
         return predicted
 
     # Predict
     def make_prediction(self, skip_output_write=True):
         for typ, data in self.data_splits.items():
             output_log = self.output_db_header + typ + '.log'
-            output_traj = [ [],[],[],[] ] # Save ts-true and ts-pred to files
+            output_traj = [ [],[] ] # Save ts-true and ts-pred to files
             
             total_mae, total_rmse, total_dmae = [],[],[]
             for n, f in enumerate(data):
@@ -327,31 +326,25 @@ class GNNpredictor:
                     
                 if self.current_model_pts is None: # A single model
                     ts_pred = self.predict_ts(reac, prod, ts_true) 
-                    ts, ts_ref = ts_pred, ts_true
-                    
                 else: # Many models: average of predictions
-                    ts_preds, compare_TSs = [],[]
+                    ts_preds = []
                     for m in self.models:
                         self.model = m
-                        ts_pred, active_atoms_index, compare_TS  = self.predict_ts(reac, prod, ts_true) 
+                        ts_pred  = self.predict_ts(reac, prod, ts_true) 
                         ts_preds.append(ts_pred)
-                        compare_TSs.append(compare_TS)
-                    pos1 = np.mean([ at.get_positions() for at in ts_preds ], axis=0 )
-                    pos2 = np.mean([ at[0].get_positions() for at in compare_TSs ], axis=0 )
-                    ts_pred.positions = pos1
-                    compare_TS[0].positions = pos2
+                    ts_pred = structure_average(ts_preds)
                 
                 # Output analysis
-                if self.data_mode == 0:              
-                    error_mae  = np.mean( np.abs(ts.positions - ts_ref.positions) ) 
-                    error_rmse = np.sqrt( np.mean( (ts.positions - ts_ref.positions)**2 ) ) 
+                if self.data_mode == 0:        
+                    error_mae  = np.mean( np.abs(ts_pred.positions - ts_true.positions) ) 
+                    error_rmse = np.sqrt( np.mean( (ts_pred.positions - ts_true.positions)**2 ) ) 
                     total_mae.append( error_mae )
                     total_rmse.append( error_rmse )
                     #print( f'Prediction MAE and RMSE: {error_mae:.3f}  {error_rmse:.3f} for system {n}' )
 
                     # D-MAE
-                    dists_ts = ts.get_all_distances(mic=True)
-                    dists_ts_ref = ts_ref.get_all_distances(mic=True)
+                    dists_ts = ts_pred.get_all_distances(mic=True)
+                    dists_ts_ref = ts_true.get_all_distances(mic=True)
                     error_dmae = np.mean( np.abs(dists_ts - dists_ts_ref) )
                     total_dmae.append( error_dmae )
 
@@ -390,7 +383,6 @@ class GNNpredictor:
                 if not skip_output_write:
                     write( self.output_db_header+typ+'_ts-pred.xyz',  output_traj[0])
                     write( self.output_db_header+typ+'_ts-true.xyz',  output_traj[1])
-
                     with open(output_log, 'w') as f1:
                         for n in range( len(data) ):
                             line = f"{n},{total_mae[n]},{total_rmse[n]},{total_dmae[n]}"+"\n"
