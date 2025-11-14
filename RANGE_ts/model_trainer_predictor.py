@@ -11,11 +11,10 @@ from RANGE_ts.utility import determine_model_name
 import matplotlib.pyplot as plt
 import numpy as np
 import pickle
-import itertools
-import argparse
+#import itertools
 
 import torch
-from torch.utils.data import Dataset #, DataLoader
+#from torch.utils.data import Dataset #, DataLoader
 from torch_geometric.loader import DataLoader  
 
 from ase.io import read, write
@@ -38,11 +37,11 @@ class GNNtrainer:
         
         self.hp = {"hidden": self.hidden_layer_size, "n_layer": self.n_layer, "max_feature_dim": self.feature_size}
         
+        self.force_model = args.force_model
             
         # Data input/output setting
         self.data_file_list = data_file_list
-        self.data_tag = data_tag + f'-f{self.feature_size}-Ra{self.cutoff_active}'
-        self.output_data_path = '../Saved_feature-' +self.data_tag+ '.pkl'
+        self.data_tag = data_tag + f'-f{self.feature_size}-Ra{self.cutoff_active}-noRPswapped'
         
         # Model setting
         self.lr_start = 1e-3
@@ -50,25 +49,21 @@ class GNNtrainer:
         self.max_epochs = 800
         self.weight_decay = 1e-6
         
-        model_pt_header = f"best_gnn-{self.data_tag}-Rg{self.cutoff_graph}-nsize{self.n_layer}-hsize{self.hidden_layer_size}"
-        self.current_model_pt, self.model_pt = determine_model_name(model_pt_header, ignore_existing=False)
-        # Force build the model from scratch or previous checkpoint
-        if os.path.exists(args.force_model):
-            self.current_model_pt = args.force_model
-            self.model_pt = 'next-'+args.force_model
-            print("Forced restart from master model")
-        
     # data pre-process and loader
-    def prepare_data(self):
+    def prepare_data(self, if_rp_swap_included=False):
+        if if_rp_swap_included:
+            self.data_tag = self.data_tag.replace('noRPswapped', 'AddRPswapped')
+        self.output_data_path = '../Saved_feature-' +self.data_tag+ '.pkl'
+        
         # Initialize feature from scratch and save/update feature instance
         if not os.path.exists(self.output_data_path):
             print('Initializing feature process...')
             struct_feat = Structure_feature(max_feature_dim=self.feature_size, 
                                             cutoff_active_atoms=self.cutoff_active, cutoff_graph_neighbor=self.cutoff_graph)
-            struct_feat.load_trajectories(self.data_file_list)        # load traj
+            struct_feat.load_trajectories(self.data_file_list, if_rp_swap_included=if_rp_swap_included)        # load traj
             struct_feat.compute_feature_lists(move_thr=0.2) # compute manipulation info
             struct_feat.generate_active_traj(output_data_path=None)  # generate represetative traj (active traj)
-            struct_feat.generate_dataset_representation(if_rp_swap_included=False)   # generate representation (e.g. graph)
+            struct_feat.generate_dataset_representation()   # generate representation (e.g. graph)
             # Write to file for re-use
             with open(self.output_data_path, "wb") as f1:
                 pickle.dump(struct_feat, f1)
@@ -90,6 +85,14 @@ class GNNtrainer:
         
     # Model builder or loader
     def prepare_model(self):
+        model_pt_header = f"best_gnn-{self.data_tag}-Rg{self.cutoff_graph}-nsize{self.n_layer}-hsize{self.hidden_layer_size}"
+        self.current_model_pt, self.model_pt = determine_model_name(model_pt_header, ignore_existing=False)
+        # Force build the model from scratch or previous checkpoint
+        if os.path.exists( self.force_model ):
+            self.current_model_pt = self.force_model
+            self.model_pt = 'next-'+self.force_model
+            print("Forced restart from master model")
+            
         nn_GNN = mGNN
         if self.current_model_pt is None:
             print("Initialize ML model...")
@@ -99,7 +102,7 @@ class GNNtrainer:
             self.opt = torch.optim.AdamW(self.model.parameters(), lr=self.lr_start, weight_decay=self.weight_decay) # Consider weight decay (L2 regularization)
             self.sched = torch.optim.lr_scheduler.ReduceLROnPlateau(self.opt, patience=8, factor=0.3, min_lr=1e-6)
         else:  # Restart training 
-            print(f"Reload ML model from {self.current_model_pt}...")
+            print(f"Reload ML model from {self.current_model_pt} ")
             ckpt = torch.load(self.current_model_pt, map_location=self.device)
             self.model = nn_GNN(**ckpt["hp"]).to(self.device)
             self.model.load_state_dict( ckpt["model_state"] )
@@ -195,10 +198,7 @@ class GNNpredictor:
         self.current_model_pt = args.model
         self.cutoff_active = args.cutoff_active
         self.cutoff_graph = args.cutoff_graph
-        self.if_swap_rp = args.swap_rp=='on'
-        
-        #self.data_file_list = data_file_list
-        #self.data_tag = data_tag + f'-f{self.feature_size}-Ra{self.cutoff_active}'
+        self.swap_rp = {'off':0,'on':1,'both':2,}[args.swap_rp]
         
         self.log_file = []  # everything to be logged is added here
         
@@ -216,11 +216,11 @@ class GNNpredictor:
             if len(self.current_model_pt)==1:
                 self.current_model_pt = self.current_model_pt[0]
             else:
-                raise ValueError(f'Model path {self.current_model_pt} is invalid')
+                raise ValueError(f'Model path {self.current_model_pt} cannot be used properly.')
     
-    # Load the trained model
+    # Load a trained model
     def load_model(self):
-        print(f"Read ML model from {self.current_model_pt}...")
+        print(f"Read ML model from {self.current_model_pt} ")
         nn_GNN = mGNN
         ckpt = torch.load(self.current_model_pt, map_location=self.device)
         self.model = nn_GNN(**ckpt["hp"]).to(self.device)
@@ -237,7 +237,7 @@ class GNNpredictor:
                 total_num_para += param.numel()
         print(f"Total num of parameters: {total_num_para}")
         self.log_file.append( f"Total num of parameters: {total_num_para} \n" )
-        
+    # Load a list of trained model ensemble   
     def load_models(self):
         self.models = []
         for pt in self.current_model_pts:
@@ -255,11 +255,15 @@ class GNNpredictor:
             self.data_mode = 1
             
         self.output_db_header = f"output_{data_tag}_"
-        if self.if_swap_rp:
-            self.output_db_header += "RPswaped_"
+        if self.swap_rp==0:
+            self.output_db_header += "0RP_"
+        elif self.swap_rp==1:
+            self.output_db_header += "1PR_"
+        elif self.swap_rp==2:
+            self.output_db_header += "2Both_"
             
-    # Compute from file name/path
-    def predict_ts(self, input_reac, input_prod, input_ts_true=None ):
+    # Compute one case
+    def compute_ts(self, input_reac, input_prod, input_ts_true=None ):
         # Data preparation
         active_reac, active_prod, active, center, R, t = self.struct_feat.generate_active_double_ends(input_reac,input_prod) # preprocess
         data = self.struct_feat.generate_single_representation(active_reac, active_prod) # to graph feature
@@ -289,9 +293,23 @@ class GNNpredictor:
         else:
             active_traj_true = None
             
-        return ts_pred , active, [active_ts, active_traj_true] # the final TS, and the active list of atoms, and the comparison of pred/true active TS
+        return ts_pred #, active, active_ts, active_traj_true] # the final TS, and the active list of atoms, and the comparison of pred/true active TS
+    
+    # Compute based on RP mode
+    def predict_ts(self, reac, prod, ts):
+        if self.swap_rp==0:
+            predicted = self.compute_ts(reac, prod, ts)
+        elif self.swap_rp==1:
+            predicted = self.compute_ts(prod, reac, ts)
+        elif self.swap_rp==2:
+            predicted1 = self.compute_ts(reac, prod, ts)
+            predicted2 = self.compute_ts(prod, reac, ts)
+            predicted = predicted1.copy()
+            predicted.positions = (predicted1.positions + predicted2.positions )*0.5
+        return predicted
 
-    def make_prediction(self):
+    # Predict
+    def make_prediction(self, skip_output_write=True):
         for typ, data in self.data_splits.items():
             output_log = self.output_db_header + typ + '.log'
             output_traj = [ [],[],[],[] ] # Save ts-true and ts-pred to files
@@ -302,20 +320,16 @@ class GNNpredictor:
                     print('-->',n)
                     
                 if self.data_mode == 0:
-                    if not self.if_swap_rp:
-                        reac, ts_true, prod = read(str(f), index=":")
-                    else:
-                        prod, ts_true, reac = read(str(f), index=":")
+                    reac, ts_true, prod = read(str(f), index=":")                     
                 elif self.data_mode == 1:
                     ts_true = None
-                    if not self.if_swap_rp:
-                        reac, prod = read(str(f), index=":2")
-                    else:
-                        prod, reac = read(str(f), index=":2")
+                    reac, prod = read(str(f), index=":")
                     
-                if self.current_model_pts is None:
-                    ts_pred, active_atoms_index, compare_TS  = self.predict_ts(reac, prod, ts_true) 
-                else: # average of predictions
+                if self.current_model_pts is None: # A single model
+                    ts_pred = self.predict_ts(reac, prod, ts_true) 
+                    ts, ts_ref = ts_pred, ts_true
+                    
+                else: # Many models: average of predictions
                     ts_preds, compare_TSs = [],[]
                     for m in self.models:
                         self.model = m
@@ -327,9 +341,8 @@ class GNNpredictor:
                     ts_pred.positions = pos1
                     compare_TS[0].positions = pos2
                 
-                if self.data_mode == 0:
-                    ts, ts_ref = compare_TS[0], compare_TS[1]  # if we consider the error in active atoms 
-                
+                # Output analysis
+                if self.data_mode == 0:              
                     error_mae  = np.mean( np.abs(ts.positions - ts_ref.positions) ) 
                     error_rmse = np.sqrt( np.mean( (ts.positions - ts_ref.positions)**2 ) ) 
                     total_mae.append( error_mae )
@@ -352,15 +365,7 @@ class GNNpredictor:
                     output_traj[0].append(ts_pred)
                     
             # Write output
-            write( self.output_db_header+typ+'_ts-pred.xyz',  output_traj[0])
             if self.data_mode == 0:
-                write( self.output_db_header+typ+'_ts-true.xyz',  output_traj[1])
-
-                with open(output_log, 'w') as f1:
-                    for n in range( len(data) ):
-                        line = f"{n},{total_mae[n]},{total_rmse[n]},{total_dmae[n]}"+"\n"
-                        f1.write( line )
-                
                 print(f"=== Summary of {typ} ===")
                 # Comput: Standard Error of the Mean (SEM)
                 mae_avg  = np.mean(total_mae)
@@ -381,9 +386,20 @@ class GNNpredictor:
                 self.log_file.append( f'Average:  MAE =  {mae_avg:.3f} +/- {mae_sem:.3f} \n' )
                 self.log_file.append( f'Average: RMSE = {rmse_avg:.3f} +/- {rmse_sem:.3f} \n' )
                 self.log_file.append( f'Average: DMAE = {dmae_avg:.3f} +/- {dmae_sem:.3f} \n' )
+                
+                if not skip_output_write:
+                    write( self.output_db_header+typ+'_ts-pred.xyz',  output_traj[0])
+                    write( self.output_db_header+typ+'_ts-true.xyz',  output_traj[1])
+
+                    with open(output_log, 'w') as f1:
+                        for n in range( len(data) ):
+                            line = f"{n},{total_mae[n]},{total_rmse[n]},{total_dmae[n]}"+"\n"
+                            f1.write( line )
             elif self.data_mode == 1:
                 print("Prediction completed")
-    
+                if not skip_output_write:
+                    write( self.output_db_header+typ+'_ts-pred.xyz',  output_traj[0])
+                    
     def save_log(self):
         with open(f'{self.output_db_header}_Model_Info.log','w') as f1:
             for line in self.log_file:

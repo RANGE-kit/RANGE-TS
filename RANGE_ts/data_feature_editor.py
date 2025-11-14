@@ -29,8 +29,14 @@ class Structure_feature:
         self.cutoff_active_atoms = cutoff_active_atoms
         self.cutoff_graph_neighbor = cutoff_graph_neighbor
         
+    # swap frames for input during trajectory loading
+    def swap_frame(self, frames_old, f_old ):
+        frames_new = [ frames_old[2] , frames_old[1] , frames_old[0] ]
+        f_new = 'SwapRP-' + f_old
+        return frames_new, f_new
+        
     # ---------- load trajectories from a list of files ----------
-    def load_trajectories(self, file_list):
+    def load_trajectories(self, file_list, if_rp_swap_included=False):
         """
         Parameters
             file_list : list[trajectory files path]  XYZ trajectories (3 frames each)
@@ -51,6 +57,10 @@ class Structure_feature:
                     else:
                         trajectories.append(frames)
                         file_names.append(f)
+                        if if_rp_swap_included:
+                            frames2, f2 = self.swap_frame(frames,f)
+                            trajectories.append(frames2)
+                            file_names.append(f2)
         else:
             for f in file_list:
                 frames = read(str(f), index=":")
@@ -59,6 +69,10 @@ class Structure_feature:
                 else:
                     trajectories.append(frames)
                     file_names.append(f)
+                    if if_rp_swap_included:
+                        frames2, f2 = self.swap_frame(frames,f)
+                        trajectories.append(frames2)
+                        file_names.append(f2)
         print('Finish loading trajectories')
         self.trajectories =  trajectories   # All trajectories from file
         self.file_names = file_names        # The name of trajectories from file ( full path )
@@ -347,19 +361,15 @@ class Structure_feature:
         return  data
     
     # 2.1 Generate dataset
-    def generate_dataset_representation(self, method=1, if_rp_swap_included=True):
+    def generate_dataset_representation(self, method=1):
         trajectory_features = []
         for traj in self.active_trajectories:
             # atoms to feature
             if method==1:
                 feature = self.atoms_to_graph( traj[0], traj[2], traj[1] ) 
-                if if_rp_swap_included:
-                    feature2 = self.atoms_to_graph( traj[2], traj[0], traj[1] )
             else:
                 raise ValueError('Method setting not supported')
             trajectory_features.append( feature )
-            if if_rp_swap_included:
-                trajectory_features.append( feature2 )
         self.trajectory_features = trajectory_features
             
     def generate_single_representation(self, input_reac, input_prod): # They are preprocessed

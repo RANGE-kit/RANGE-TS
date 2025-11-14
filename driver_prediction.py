@@ -22,8 +22,9 @@ parser.add_argument('--feature', type=int, default=64, help='max feature size')
 parser.add_argument('--cutoff_active', type=float, default=3.0,  help='cutoff for active atoms')
 parser.add_argument('--cutoff_graph',  type=float, default=3.0,  help='cutoff for graph neighbor')
 parser.add_argument('--model',   type=str, help='model path', default='best.pt')
-parser.add_argument('--swap_rp', type=str, help='if swap R and P position', default='off')
-args = parser.parse_args()
+parser.add_argument('--swap_rp', type=str, help='if swap R and P position', default='both') # off, on, both
+#args = parser.parse_args( )
+args = parser.parse_args( ['--model', 'best_gnn-trans1x-f64-Ra3.0-AddRPswapped-Rg3.0-nsize1-hsize32-gen000.pt'] )
 print( args )
 
 """ --- data selection  -------- """
@@ -46,5 +47,5 @@ input_xyz , name_tag = input_xyz1 , 'trans1x'
 predictor = GNNpredictor(args)
 predictor.load_model()
 predictor.load_data( input_xyz , name_tag, mode='dataset')  # mode='dataset' or 'new'
-predictor.make_prediction()
-predictor.save_log()
+predictor.make_prediction( skip_output_write=True )
+#predictor.save_log()

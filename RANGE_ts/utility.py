@@ -16,12 +16,12 @@ def determine_model_name(model_pt_header, ignore_existing=False):
     current_model = sorted([ f for f in os.listdir('./') if model_pt_header in f and '.pt' in f ])
     if len(current_model)==0 or ignore_existing:
         current_model = None
-        next_model = model_pt_header+'-000.pt'
+        next_model = model_pt_header+'-gen000.pt'
     else:
         current_model = current_model[-1]
-        ind = current_model.split('-')[-1]  # xxx.pt
+        ind = current_model.split('-gen')[-1]  # xxx.pt
         ind = int(ind[:-3]) + 1 # xxx+1
-        next_model = model_pt_header +'-'+ str(ind).rjust(3, '0') + '.pt'  
+        next_model = model_pt_header +'-gen'+ str(ind).rjust(3, '0') + '.pt'  
     return current_model , next_model
 
 

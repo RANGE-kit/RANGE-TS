@@ -46,7 +46,7 @@ input_xyz , name_tag = input_xyz1 , 'trans1x'
 
 """ --- training  -------- """
 trainer = GNNtrainer(args, input_xyz , name_tag)
-trainer.prepare_data()
+trainer.prepare_data(if_rp_swap_included=True)
 trainer.prepare_model()
 trainer.train_model()
 trainer.test_model()
