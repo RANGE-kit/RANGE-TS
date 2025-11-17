@@ -26,6 +26,12 @@ def determine_model_name(model_pt_header, ignore_existing=False):
         next_model = model_pt_header +'-gen'+ str(ind).rjust(3, '0') + '.pt'  
     return current_model , next_model
 
+def structure_difference(at1, at2, pbc=True):
+    cell = at1.get_cell()
+    diff_raw = at1.positions - at2.positions
+    diff_mic, _ = find_mic(diff_raw, cell, pbc)
+    return diff_mic
+
 def structure_average( list_of_structures ):
     ref_struct = list_of_structures[0].copy()
     cell = ref_struct.get_cell()

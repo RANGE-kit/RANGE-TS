@@ -6,7 +6,7 @@ Created on Mon Sep 22 09:57:00 2025
 """
 from RANGE_ts.data_feature_editor import Structure_feature
 from RANGE_ts.model_nn import mGNN, aGNN, eGNN, train_epoch, validate, split_data
-from RANGE_ts.utility import determine_model_name, structure_average
+from RANGE_ts.utility import determine_model_name, structure_average, structure_difference
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -84,19 +84,20 @@ class GNNtrainer:
         self.test_loader  = DataLoader(data_splits['test_data'],  batch_size=self.batch_size, shuffle=True)
         
     # Model builder or loader
-    def prepare_model(self):
+    def prepare_model(self, force_lr=None, force_weight_decay=None):
         model_pt_header = f"best_gnn-{self.data_tag}-Rg{self.cutoff_graph}-nsize{self.n_layer}-hsize{self.hidden_layer_size}"
         self.current_model_pt, self.model_pt = determine_model_name(model_pt_header, ignore_existing=False)
+        self.best = 1e3
         # Force build the model from scratch or previous checkpoint
         if os.path.exists( self.force_model ):
             self.current_model_pt = self.force_model
             self.model_pt = 'next-'+self.force_model
+            self.best = 1e4
             print("--> Forced restart from master model")
             
         nn_GNN = mGNN
         if self.current_model_pt is None:
             print("--> Initialize ML model...")
-            self.best = 1e3
             self.start_epoch = 1
             self.model = nn_GNN(**self.hp).to(self.device)
             self.opt = torch.optim.AdamW(self.model.parameters(), lr=self.lr_start, weight_decay=self.weight_decay) # Consider weight decay (L2 regularization)
@@ -108,13 +109,19 @@ class GNNtrainer:
             self.model.load_state_dict( ckpt["model_state"] )
             self.model.eval()
 
+            if force_lr is not None:
+                self.lr_start = force_lr 
+            if force_weight_decay is not None:
+                self.weight_decay = force_weight_decay
+
             self.opt = torch.optim.AdamW(self.model.parameters(), lr=self.lr_start, weight_decay=self.weight_decay) # Consider weight decay (L2 regularization)
             self.sched = torch.optim.lr_scheduler.ReduceLROnPlateau(self.opt, patience=8, factor=0.3, min_lr=1e-6)
             self.opt.load_state_dict(ckpt["optimizer_state"])
             self.sched.load_state_dict(ckpt["scheduler_state"])
 
             self.start_epoch = ckpt["epoch"] + 1
-            self.best = ckpt["best_loss"]
+            if self.best == 1e3:
+                self.best = ckpt["best_loss"]
                 
         # Know the model
         print('  Model information: ')
@@ -126,7 +133,7 @@ class GNNtrainer:
         print(f"  Total num of parameters: {total_num_para}")
         
     # train model
-    def train_model(self, if_plot_lr=False):
+    def train_model(self, patience_max=20, if_plot_lr=False):
         print( f'--> Start training using {self.device} ... Model will be saved to {self.model_pt}' )
         performance_track = []
         patience = 0 # early stop counter
@@ -148,7 +155,7 @@ class GNNtrainer:
                 patience = 0
             else:
                 patience += 1
-                if patience>30:
+                if patience>patience_max:
                     print('Early stop due to no improvement')
                     break  
         print("Best val MAE or RMSE (Å):", self.best)
@@ -334,10 +341,13 @@ class GNNpredictor:
                         ts_preds.append(ts_pred)
                     ts_pred = structure_average(ts_preds)
                 
+                ts_true.wrap()
+                ts_pred.wrap()
                 # Output analysis
                 if self.data_mode == 0:        
-                    error_mae  = np.mean( np.abs(ts_pred.positions - ts_true.positions) ) 
-                    error_rmse = np.sqrt( np.mean( (ts_pred.positions - ts_true.positions)**2 ) ) 
+                    pos_diff = structure_difference(ts_pred, ts_true)
+                    error_mae  = np.mean( np.abs(pos_diff) ) 
+                    error_rmse = np.sqrt( np.mean( (pos_diff)**2 ) ) 
                     total_mae.append( error_mae )
                     total_rmse.append( error_rmse )
                     #print( f'Prediction MAE and RMSE: {error_mae:.3f}  {error_rmse:.3f} for system {n}' )
@@ -349,8 +359,7 @@ class GNNpredictor:
                     total_dmae.append( error_dmae )
 
                     #   record structures
-                    ts_true.wrap()
-                    ts_pred.wrap()
+
                     output_traj[0].append(ts_pred)
                     output_traj[1].append(ts_true)
                     
