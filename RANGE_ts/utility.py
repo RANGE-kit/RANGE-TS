@@ -10,6 +10,7 @@ import numpy as np
 import torch
 
 from ase.geometry import find_mic
+from ase.db import connect
 
 import os
 
@@ -54,6 +55,49 @@ def structure_average( list_of_structures ):
     
     ref_struct.wrap()
     return ref_struct
+
+def select_atoms(atoms, ener, name, num):
+    sorted_idx = np.argsort(ener) # from low to high
+    if len(sorted_idx)<=num:
+        index = sorted_idx
+    else:
+        n = 1
+        index = [ sorted_idx[0] ]
+        while len(index)<num:
+            ref = index[-1]  # index of ref point
+            new = sorted_idx[n]  # index of the new point
+            if (ener[ref] - ener[new])/ener[ref] > 1e-3: # two different energy
+                index.append( new )
+                n+=1
+            else: # similar energy, then check structure
+                _, diff_length = structure_difference( atoms[ref], atoms[new])
+                if np.amax(diff_length) > 0.5: # There are different
+                    index.append( new )
+                    n+=1
+                else:
+                    n+=1
+            if n==len(sorted_idx):
+                break
+    return atoms[index], ener[index], name[index]
+
+def read_atoms_from_db( db_path, num=10 ):
+    db = connect(db_path)
+    ener, name, atoms = [],[],[]
+    for row in db.select():
+        atoms.append( row.toatoms() )
+        #vec.append( row.data.input_vector )
+        ener.append( row.data.output_energy )
+        name.append( row.data.compute_name )
+    atoms, ener, name = select_atoms( np.array(atoms), np.array(ener), np.array(name), num)
+    return  atoms, ener, name
+
+def mix_rp(reac, prod):
+    traj = []
+    for r in reac:
+        for p in prod:
+            traj.append( [r,p] )
+    return traj
+
 
 # ================== Hilbert conversion ======================
 # ---------- 1. flat index ↔ Hilbert 2-D ----------

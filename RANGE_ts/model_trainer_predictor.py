@@ -151,7 +151,10 @@ class GNNtrainer:
             if target_loss < self.best:
                 self.best = target_loss
                 torch.save( {"epoch": epoch, "optimizer_state": self.opt.state_dict(), "scheduler_state": self.sched.state_dict(),
-                             "best_loss": self.best, "hp": self.hp, "model_state": self.model.state_dict() }, self.model_pt)
+                             "best_loss": self.best, "hp": self.hp, "model_state": self.model.state_dict(),
+                             "feature_size": self.feature_size, "cutoff_active": self.cutoff_active, "cutoff_graph": self.cutoff_graph,
+                             }, 
+                           self.model_pt)
                 patience = 0
             else:
                 patience += 1
@@ -259,7 +262,10 @@ class GNNpredictor:
             self.data_mode = 0
         elif mode=='new':  # From a new data: a list of file name (path)
             self.data_splits = dict(all_data=data_file_list)
-            self.data_mode = 1
+            if isinstance(data_file_list[0], str):  # input is a list of files
+                self.data_mode = 10
+            elif isinstance(data_file_list[0], list):  # input is a list of traj
+                self.data_mode = 11
             
         self.output_db_header = f"output_{data_tag}_"
         if self.swap_rp==0:
@@ -316,9 +322,10 @@ class GNNpredictor:
 
     # Predict
     def make_prediction(self, skip_output_write=True):
+        all_outputs = {}
         for typ, data in self.data_splits.items():
             output_log = self.output_db_header + typ + '.log'
-            output_traj = [ [],[] ] # Save ts-true and ts-pred to files
+            output_traj = [ [],[],[],[] ] # Save ts-true and ts-pred to files
             
             total_mae, total_rmse, total_dmae = [],[],[]
             for n, f in enumerate(data):
@@ -327,9 +334,12 @@ class GNNpredictor:
                     
                 if self.data_mode == 0:
                     reac, ts_true, prod = read(str(f), index=":")                     
-                elif self.data_mode == 1:
+                elif self.data_mode == 10:
                     ts_true = None
                     reac, prod = read(str(f), index=":")
+                elif self.data_mode == 11:
+                    ts_true = None
+                    reac, prod = f[0],f[1]
                     
                 if self.current_model_pts is None: # A single model
                     ts_pred = self.predict_ts(reac, prod, ts_true) 
@@ -363,8 +373,10 @@ class GNNpredictor:
                     output_traj[0].append(ts_pred)
                     output_traj[1].append(ts_true)
                     
-                elif self.data_mode == 1:
-                    output_traj[0].append(ts_pred)
+                elif self.data_mode in [10,11]:
+                    output_traj[0].append(reac)
+                    output_traj[1].append(ts_pred)
+                    output_traj[2].append(prod)
                     
             # Write output
             if self.data_mode == 0:
@@ -396,10 +408,16 @@ class GNNpredictor:
                         for n in range( len(data) ):
                             line = f"{n},{total_mae[n]},{total_rmse[n]},{total_dmae[n]}"+"\n"
                             f1.write( line )
-            elif self.data_mode == 1:
+            elif self.data_mode in [10,11]:
                 print("Prediction completed")
                 if not skip_output_write:
-                    write( self.output_db_header+typ+'_ts-pred.xyz',  output_traj[0])
+                    write( self.output_db_header+typ+'_reac.xyz',  output_traj[0])
+                    write( self.output_db_header+typ+'_ts-pred.xyz',  output_traj[1])
+                    write( self.output_db_header+typ+'_prod.xyz',  output_traj[2])
+            
+            # return output for analysis
+            all_outputs[typ] = output_traj[0]
+        return all_outputs
                     
     def save_log(self):
         with open(f'{self.output_db_header}_Model_Info.log','w') as f1:
