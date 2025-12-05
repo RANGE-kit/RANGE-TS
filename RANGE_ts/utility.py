@@ -11,6 +11,7 @@ import torch
 
 from ase.geometry import find_mic
 from ase.db import connect
+from ase.io import read, write
 
 import os
 
@@ -27,11 +28,12 @@ def determine_model_name(model_pt_header, ignore_existing=False):
         next_model = model_pt_header +'-gen'+ str(ind).rjust(3, '0') + '.pt'  
     return current_model , next_model
 
+
 def structure_difference(at1, at2, pbc=True):
     cell = at1.get_cell()
     diff_raw = at1.positions - at2.positions
-    diff_mic, _ = find_mic(diff_raw, cell, pbc)
-    return diff_mic
+    diff_mic, diff_length = find_mic(diff_raw, cell, pbc)
+    return diff_mic , diff_length
 
 def structure_average( list_of_structures ):
     ref_struct = list_of_structures[0].copy()
@@ -56,7 +58,9 @@ def structure_average( list_of_structures ):
     ref_struct.wrap()
     return ref_struct
 
+
 def select_atoms(atoms, ener, name, num):
+    atoms_selected, ener_selected, name_selected = [],[],[]
     sorted_idx = np.argsort(ener) # from low to high
     if len(sorted_idx)<=num:
         index = sorted_idx
@@ -66,21 +70,27 @@ def select_atoms(atoms, ener, name, num):
         while len(index)<num:
             ref = index[-1]  # index of ref point
             new = sorted_idx[n]  # index of the new point
-            if (ener[ref] - ener[new])/ener[ref] > 1e-3: # two different energy
+            if (ener[ref] - ener[new])/ener[ref] > 1e-4: # two different energy
                 index.append( new )
                 n+=1
             else: # similar energy, then check structure
-                _, diff_length = structure_difference( atoms[ref], atoms[new])
-                if np.amax(diff_length) > 0.5: # There are different
+                disp = structure_difference( atoms[ref], atoms[new]) 
+                disp = np.linalg.norm(disp, axis=1)  # The displacement distance.
+                if np.amax(disp) > 0.5: # There are different
                     index.append( new )
                     n+=1
                 else:
                     n+=1
             if n==len(sorted_idx):
                 break
-    return atoms[index], ener[index], name[index]
+    for n in index:
+        atoms_selected.append( atoms[n] )
+        ener_selected.append( ener[n] )
+        name_selected.append( name[n] )
+    return atoms_selected, ener_selected, name_selected 
 
-def read_atoms_from_db( db_path, num=10 ):
+
+def read_atoms_from_db( db_path, num ):
     db = connect(db_path)
     ener, name, atoms = [],[],[]
     for row in db.select():
@@ -88,80 +98,47 @@ def read_atoms_from_db( db_path, num=10 ):
         #vec.append( row.data.input_vector )
         ener.append( row.data.output_energy )
         name.append( row.data.compute_name )
-    atoms, ener, name = select_atoms( np.array(atoms), np.array(ener), np.array(name), num)
+    atoms, ener, name = select_atoms( atoms, ener, name, num)
     return  atoms, ener, name
 
-def mix_rp(reac, prod):
+def read_atoms_from_xyz( xyz_path, num ):
+    print( 'Reading from: ', xyz_path )
+    traj = read( xyz_path, index=":")
+    ener = np.array([atoms.get_potential_energy() for atoms in traj ])
+    name = [ str(n) for n in range(len(ener)) ]
+    if isinstance(num, int): # num of structures
+        traj1, ener1, name1 = select_atoms( traj, ener, name, num)
+    elif isinstance(num, float): # The relative energy upper limit
+        mask = ener < np.amin(ener) + num
+        traj1, ener1, name1 = [],[],[]
+        for n in range( len(mask) ):
+            if mask[n]:
+                traj1.append( traj[n] )
+                ener1.append( ener[n] )
+                name1.append( name[n] )
+    return traj1, ener1, name1
+
+
+def validate_rp_pair(reac, prod, cutoff_disp):
+    # Check if one reac and one prod can make a good pair
+    # check displacement from r to p
+    disp_mic, disp_length = structure_difference(reac, prod) 
+    index_sorted = np.argsort(disp_length)
+    # The biggest 3 disp
+    disp_max3 = disp_length[ index_sorted[-3:] ] 
+    if np.mean(disp_max3)< cutoff_disp:
+        valid = True
+    else:
+        valid = False
+    return valid
+
+def mix_rp(reac, prod, cutoff_disp=3):
     traj = []
     for r in reac:
         for p in prod:
-            traj.append( [r,p] )
+            if validate_rp_pair(r,p, cutoff_disp):
+                traj.append( [r,p] )
+    print(f"Reactant/product pairs are prepared... Input length {len(reac)} {len(prod)}. Output pair length {len(traj)}")
     return traj
 
 
-# ================== Hilbert conversion ======================
-# ---------- 1. flat index ↔ Hilbert 2-D ----------
-def hilbert_2d(idx, N):
-    """convert flat index 0…N²-1 → (row, col) on N×N Hilbert curve"""
-    from hilbertcurve import HilbertCurve
-    hc = HilbertCurve(int(np.log2(N)), 2)          # p = log2(N), n = 2
-    r, c = hc.point_from_distance(idx)
-    return r, c
-
-def inv_hilbert_2d(r, c, N):
-    """(row, col) → flat index"""
-    from hilbertcurve import HilbertCurve
-    hc = HilbertCurve(int(np.log2(N)), 2)
-    return hc.distance_from_points([r, c])
-
-# ---------- 2. TS image → Hilbert image ----------
-def ts_to_hilbert(ts_img, atom_types, mask):
-    """
-    ts_img  : (N,N,3)  Cartesian coordinates
-    atom_types : (N*N,)  atomic numbers (raster order)
-    mask    : (N,N)  bool  1 = real atom
-    returns
-        hil_img  : (N,N,3)  coordinates in Hilbert order
-        hil_Z    : (N,N)    atomic numbers in Hilbert order
-        order    : (N*N,)   permutation  old_flat → new_flat
-    """
-    N = ts_img.shape[0]
-    flat_coord = ts_img.reshape(N*N, 3)        # raster order
-    flat_Z     = atom_types                    # already flat
-    hil_coord  = np.empty_like(flat_coord)
-    hil_Z      = np.empty(N*N, dtype=flat_Z.dtype)
-
-    order = np.empty(N*N, dtype=int)
-    for old_idx in range(N*N):
-        if mask.ravel()[old_idx]:              # only real atoms
-            r, c = hilbert_2d(old_idx, N)
-            new_idx = r * N + c
-            hil_coord[new_idx] = flat_coord[old_idx]
-            hil_Z[new_idx]     = flat_Z[old_idx]
-            order[old_idx]     = new_idx
-        else:
-            order[old_idx] = old_idx           # padding stays put
-    return hil_coord.reshape(N, N, 3), hil_Z.reshape(N, N), order
-
-# ---------- 3. Hilbert image → original TS image ----------
-def hilbert_to_ts(hil_img, hil_Z, order):
-    """
-    Inverse of ts_to_hilbert
-    hil_img : (N,N,3)
-    hil_Z   : (N,N)
-    order   : (N*N,)  permutation returned by ts_to_hilbert
-    returns
-        ts_img  : (N,N,3)  back in original raster order
-        Z_orig  : (N*N,)   atomic numbers in raster order
-    """
-    N = hil_img.shape[0]
-    flat_hil = hil_img.reshape(N*N, 3)
-    flat_Z   = hil_Z.ravel()
-    flat_ts  = np.empty_like(flat_hil)
-    flat_Z_o = np.empty_like(flat_Z)
-
-    for old_idx in range(N*N):
-        new_idx = order[old_idx]
-        flat_ts[old_idx]  = flat_hil[new_idx]
-        flat_Z_o[old_idx] = flat_Z[new_idx]
-    return flat_ts.reshape(N, N, 3), flat_Z_o

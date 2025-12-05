@@ -19,6 +19,8 @@ from torch_geometric.loader import DataLoader
 
 from ase.io import read, write
 
+from tqdm import tqdm
+
 import os
 os.environ['KMP_DUPLICATE_LIB_OK'] = 'True'
 
@@ -257,6 +259,9 @@ class GNNpredictor:
         
     # Load the data to be computed
     def load_data(self, data_file_list, data_tag, mode='dataset'):
+        if len(data_file_list)==0:
+            raise ValueError("Input data has no valid point")
+        
         if mode=='dataset': # From dataset used in training, to verify things
             self.data_splits = split_data( data_file_list, test_size=0.2, val_size=0.2, seed=42, input_format=data_file_list ) # contains file name
             self.data_mode = 0
@@ -322,16 +327,16 @@ class GNNpredictor:
 
     # Predict
     def make_prediction(self, skip_output_write=True):
+        print("Start TS prediction...")
         all_outputs = {}
         for typ, data in self.data_splits.items():
+            print('Work on data: ', typ)
             output_log = self.output_db_header + typ + '.log'
             output_traj = [ [],[],[],[] ] # Save ts-true and ts-pred to files
             
             total_mae, total_rmse, total_dmae = [],[],[]
-            for n, f in enumerate(data):
-                if n%500==0:
-                    print('-->',n)
-                    
+            for n, F in tqdm(enumerate(data), total=len(data), desc="Processing items"):
+                # Get predicted TS
                 if self.data_mode == 0:
                     reac, ts_true, prod = read(str(f), index=":")                     
                 elif self.data_mode == 10:
@@ -340,7 +345,7 @@ class GNNpredictor:
                 elif self.data_mode == 11:
                     ts_true = None
                     reac, prod = f[0],f[1]
-                    
+
                 if self.current_model_pts is None: # A single model
                     ts_pred = self.predict_ts(reac, prod, ts_true) 
                 else: # Many models: average of predictions
@@ -350,11 +355,12 @@ class GNNpredictor:
                         ts_pred  = self.predict_ts(reac, prod, ts_true) 
                         ts_preds.append(ts_pred)
                     ts_pred = structure_average(ts_preds)
-                
-                ts_true.wrap()
                 ts_pred.wrap()
+
                 # Output analysis
                 if self.data_mode == 0:        
+                    ts_true.wrap()
+
                     pos_diff = structure_difference(ts_pred, ts_true)
                     error_mae  = np.mean( np.abs(pos_diff) ) 
                     error_rmse = np.sqrt( np.mean( (pos_diff)**2 ) ) 
