@@ -8,7 +8,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch_geometric.nn import MessagePassing
+from torch_geometric.nn import MessagePassing, global_mean_pool
 from torch_geometric.utils import to_dense_batch, softmax, scatter 
 
 
@@ -66,6 +66,42 @@ class mGNN(nn.Module):
         
         # ---- energy branch disabled now. For future implementation ----
         energy = None
+        
+        return coord, mask, energy
+    
+# ---------- refined model ----------
+class mGNN(nn.Module):
+    def __init__(self, node_in=7, hidden=64, edge_in=1, n_layer=3, max_feature_dim=64):
+        super().__init__()
+        self.embed = nn.Linear(node_in, hidden)  # Input layer
+        self.layers = nn.ModuleList([mGNNLayer(hidden, edge_in, hidden) for _ in range(n_layer)])
+        self.out = nn.Linear(hidden, 3)          # Output layer: predict (dx, dy, dz)
+        self.nmax = max_feature_dim
+        # energy branch
+        self.energy_mlp = nn.Sequential(
+            nn.Linear(hidden + 3 + 2, hidden),  # pooled_h + coord + ER/EP
+            nn.SiLU(),
+            nn.Linear(hidden, hidden),
+            nn.SiLU(),
+            nn.Linear(hidden, 1)
+            )
+
+    def forward(self, data):
+        x, edge_index, edge_attr = data.x_guess, data.edge_index, data.edge_attr
+        h = self.embed(x)
+        for layer in self.layers:
+            h = h + layer(h, edge_index, edge_attr)   # residual
+        coord = self.out(h)                            # (N, 3)  (sparse)
+                    
+        # ---- reshape to dense (B, Nmax, 3) for masked loss ----
+        coord, mask = to_dense_batch(coord, data.batch, max_num_nodes=self.nmax)
+        mask = data.mask.reshape(mask.shape)
+        
+        # ---- energy branch disabled now. For future implementation ----
+        h_pooled = global_mean_pool(h, data.batch)  # global pooled graph representation. Shape (B, hidden)
+        coord_pooled = coord.mean(dim=1) # one representative refined coordinate per graph. Use the mean or the TS reaction center atom. Shape (B, 3)
+        x_ener = torch.cat([h_pooled, coord_pooled, data.x_ener], dim=-1)
+        energy = self.energy_mlp(x_ener)
         
         return coord, mask, energy
 

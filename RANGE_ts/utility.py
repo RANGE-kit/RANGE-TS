@@ -119,24 +119,37 @@ def read_atoms_from_xyz( xyz_path, num ):
     return traj1, ener1, name1
 
 
-def validate_rp_pair(reac, prod, cutoff_disp):
-    # Check if one reac and one prod can make a good pair
+def validate_rp_pair(reac, prod, cutoff_disp, ener_r=None, ener_p=None, ener_cut=5):
+    # Check if one reac and one prod can make a good pair. 
+    valid = True
+    
+    # R and P should not have too big E difference
+    if ener_r is not None and ener_p is not None:
+        ener_diff = abs(ener_r - ener_p)
+        if ener_diff > ener_cut:
+            valid = False
+            
     # check displacement from r to p
-    disp_mic, disp_length = structure_difference(reac, prod) 
-    index_sorted = np.argsort(disp_length)
-    # The biggest 3 disp
-    disp_max3 = disp_length[ index_sorted[-3:] ] 
-    if np.mean(disp_max3)< cutoff_disp:
-        valid = True
-    else:
-        valid = False
+    if valid:
+        disp_mic, disp_length = structure_difference(reac, prod) 
+        index_sorted = np.argsort(disp_length)
+        # The biggest 3 disp
+        disp_max3 = disp_length[ index_sorted[-3:] ] 
+        if np.mean(disp_max3) > cutoff_disp:
+            valid = False
+            
     return valid
 
-def mix_rp(reac, prod, cutoff_disp=3):
+def mix_rp(reac, prod, cutoff_disp=3, ener_r=None, ener_p=None, ener_cut=5):
     traj = []
-    for r in reac:
-        for p in prod:
-            if validate_rp_pair(r,p, cutoff_disp):
+    for i, r in enumerate(reac):
+        for j, p in enumerate(prod):
+            if ener_r is not None and ener_p is not None:
+                e_r, e_p = ener_r[i], ener_p[j]
+            else:
+                e_r, e_p = None, None
+                
+            if validate_rp_pair(r,p, cutoff_disp, e_r, e_p):
                 traj.append( [r,p] )
     print(f"Reactant/product pairs are prepared... Input length {len(reac)} {len(prod)}. Output pair length {len(traj)}")
     return traj

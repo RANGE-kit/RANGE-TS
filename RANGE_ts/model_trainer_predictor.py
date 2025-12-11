@@ -335,7 +335,7 @@ class GNNpredictor:
             output_traj = [ [],[],[],[] ] # Save ts-true and ts-pred to files
             
             total_mae, total_rmse, total_dmae = [],[],[]
-            for n, F in tqdm(enumerate(data), total=len(data), desc="Processing items"):
+            for n, f in tqdm(enumerate(data), total=len(data), desc="Processing items"):
                 # Get predicted TS
                 if self.data_mode == 0:
                     reac, ts_true, prod = read(str(f), index=":")                     
