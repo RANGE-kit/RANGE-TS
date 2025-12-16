@@ -274,17 +274,26 @@ class GNNpredictor:
             
         self.output_db_header = f"output_{data_tag}_"
         if self.swap_rp==0:
-            self.output_db_header += "0RP_"
+            self.output_db_header += "RP_"
         elif self.swap_rp==1:
-            self.output_db_header += "1PR_"
+            self.output_db_header += "PR_"
         elif self.swap_rp==2:
-            self.output_db_header += "2Both_"
+            self.output_db_header += "BothRP_"
             
     # Compute one case
-    def compute_ts(self, input_reac, input_prod, input_ts_true=None ):
+    def compute_ts(self, input_reac, input_prod, input_ts_true=None, input_ts_guess=None ):
+        # Energy
+        energies = []
+        for f in [input_reac,input_ts_true,input_ts_guess,input_prod]:
+            try: 
+                e = f.get_potential_energy()
+            except:
+                e = None
+            energies.append( e )
+
         # Data preparation
         active_reac, active_prod, active, center, R, t = self.struct_feat.generate_active_double_ends(input_reac,input_prod) # preprocess
-        data = self.struct_feat.generate_single_representation(active_reac, active_prod) # to graph feature
+        data = self.struct_feat.generate_single_representation(active_reac, active_prod, energies[0], energies[-1] ) # to graph feature
         n_real = int(data.mask.sum())     # remove padding → (n_real, 3)
         # The forward pass of ML
         with torch.no_grad():
@@ -311,19 +320,22 @@ class GNNpredictor:
         else:
             active_traj_true = None
             
+        # Energy
+
         return ts_pred #, active, active_ts, active_traj_true] # the final TS, and the active list of atoms, and the comparison of pred/true active TS
     
     # Compute based on RP mode
-    def predict_ts(self, reac, prod, ts):
+    def predict_ts(self, reac, prod, ts, ts_guess):
         if self.swap_rp==0:
-            predicted = self.compute_ts(reac, prod, ts)
+            predicted_ts, predicted_ener = self.compute_ts(reac, prod, ts, ts_guess)
         elif self.swap_rp==1:
-            predicted = self.compute_ts(prod, reac, ts)
+            predicted_ts, predicted_ener = self.compute_ts(prod, reac, ts, ts_guess)
         elif self.swap_rp==2:
-            predicted1 = self.compute_ts(reac, prod, ts)
-            predicted2 = self.compute_ts(prod, reac, ts)
-            predicted = structure_average( [predicted1, predicted2] )
-        return predicted
+            p1, e1 = self.compute_ts(reac, prod, ts, ts_guess)
+            p2, e2 = self.compute_ts(prod, reac, ts, ts_guess)
+            predicted_ts = structure_average( [p1, p2] )
+            predicted_ener = (e1+e2)/2
+        return predicted_ts, predicted_ener
 
     # Predict
     def make_prediction(self, skip_output_write=True):
@@ -337,6 +349,7 @@ class GNNpredictor:
             total_mae, total_rmse, total_dmae = [],[],[]
             for n, f in tqdm(enumerate(data), total=len(data), desc="Processing items"):
                 # Get predicted TS
+                input_traj = read(str(f), index=":")
                 if self.data_mode == 0:
                     reac, ts_true, prod = read(str(f), index=":")                     
                 elif self.data_mode == 10:
@@ -361,7 +374,7 @@ class GNNpredictor:
                 if self.data_mode == 0:        
                     ts_true.wrap()
 
-                    pos_diff = structure_difference(ts_pred, ts_true)
+                    pos_diff, _ = structure_difference(ts_pred, ts_true)
                     error_mae  = np.mean( np.abs(pos_diff) ) 
                     error_rmse = np.sqrt( np.mean( (pos_diff)**2 ) ) 
                     total_mae.append( error_mae )

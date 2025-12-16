@@ -23,7 +23,7 @@ from torch_geometric.data import Data
 class Structure_feature:
     """Encapsulates alignment, ordering, conversion and inverse operations."""
 
-    def __init__(self, max_feature_dim: int = 100, scalers=None, cutoff_active_atoms=5.0, cutoff_graph_neighbor=5.0):
+    def __init__(self, max_feature_dim: int=64, scalers=None, cutoff_active_atoms=5.0, cutoff_graph_neighbor=5.0):
         self.max_feature_dim = max_feature_dim # corresponds to max num of active atoms. 100-->10*10 possible
         self.scalers = scalers
         self.cutoff_active_atoms = cutoff_active_atoms
@@ -55,7 +55,7 @@ class Structure_feature:
             for f_list in file_list:
                 for f in f_list:
                     frames = read(str(f), index=":")
-                    if len(frames) != 3 or len(frames) != 4:
+                    if len(frames) != 3 and len(frames) != 4:
                         raise ValueError(f"{f} does not contain 3 frames")
                     else:
                         trajectories.append(frames)
@@ -67,7 +67,7 @@ class Structure_feature:
         else:
             for f in file_list:
                 frames = read(str(f), index=":")
-                if len(frames) != 3 or len(frames) != 4:
+                if len(frames) != 3 and len(frames) != 4:
                     raise ValueError(f"{f} does not contain 3 frames")
                 else:
                     trajectories.append(frames)
@@ -152,6 +152,7 @@ class Structure_feature:
     # ---------- build transformation parameters for trajectories ----------
     def compute_feature_lists(self, move_thr=0.2):
         active_list, rotation_list, center_list, translation_list = [], [], [], []
+        energy_list = []
         for traj in self.trajectories:
             reac, prod = traj[0], traj[-1]
             active, center, R, t = self.compute_active_info(reac, prod, move_thr)
@@ -161,12 +162,23 @@ class Structure_feature:
             translation_list.append(t)
             if len(active) > self.max_feature_dim:
                 raise ValueError(f'The length of an active list {len(active_list)} is larger than max feature dim. This should never happen at this point') 
-            #print( active )
+
+            # energy #
+            e_traj = []
+            for f in traj:
+                try:
+                    e = f.get_potential_energy()
+                except:
+                    e = None
+                e_traj.append( e )
+            energy_list.append( e_traj )
+
         print("Active list and Rotation/Translation info has been generated")
         self.active_list = active_list              # The active list for each trajectory
         self.rotation_list = rotation_list          # The Rotation matrix for each trajectory
         self.translation_list = translation_list    # The Translation matrix for each trajectory
         self.center_list = center_list              # The common center of the frames for each trajectory
+        self.traj_energies = energy_list  # The list of energies in traj
         
     # ---------- Apply R and cog to another molecule ----------
     def apply_R_and_t(self, mol: Atoms, R: np.ndarray, t: np.ndarray =[0,0,0]) -> Atoms:
@@ -254,14 +266,7 @@ class Structure_feature:
             for output_name, traj in zip(self.file_names, active_trajectories):
                 output_name = os.path.join( output_data_path, os.path.basename(output_name) )
                 write( output_name, traj) 
-                
-    # ---------- Same as generate_active_traj, but apply to only one traj. This is used during prediction when only R and P are known ----------
-    def generate_active_double_ends(self, input_reac, input_prod): 
-        active, center, R, t = self.compute_active_info(input_reac, input_prod, move_thr=0.2)
-        active_traj = self.apply_relative_vectors([input_reac, input_prod], active, center) 
-        active_traj = [ self.apply_R_and_t(f, R, t) for f in active_traj ]  # Final reac and prod
-        return active_traj[0], active_traj[1], active, center, R, t  # Preprocessed reac and prod is ready
-    
+
     
     '''  _____________________________________________________________________________________________
         | Preprocessing data is done up to here. Below are customized structure -> feature conversion|
@@ -286,22 +291,16 @@ class Structure_feature:
         return pos, atomic_nums, mask
     
     # 1.1 atom to graph
-    def atoms_to_graph(self, reac, prod, ts=None, ts_guess=None):           
+    def atoms_to_graph(self, reac, prod, ts=None, ts_guess=None, 
+                       ener_reac=None, ener_prod=None, ener_ts=None, ener_ts_guess=None): 
         # --- Atoms (active) to tensors ----
         pos1, Z, mask = self.pad_or_truncate(reac)
         pos2, _, _    = self.pad_or_truncate(prod)
-        
-        try:  # Energy term
-            ener_r = reac.get_potential_energy()
-            ener_p = prod.get_potential_energy()
-        except:
-            ener_r, ener_p = 0, 0
         
         pos1_tensor = torch.tensor(pos1, dtype=torch.float)
         pos2_tensor = torch.tensor(pos2, dtype=torch.float)
         
         center = (pos1_tensor + pos2_tensor)*0.5
-
         
         # ---- node features ----
         disp = pos2_tensor - pos1_tensor  # Displacement vector for each atom (N,3)
@@ -310,9 +309,9 @@ class Structure_feature:
         pdist1 = torch.cdist(pos1_tensor[None], pos1_tensor[None], p=2).squeeze(0)
         pdist2 = torch.cdist(pos2_tensor[None], pos2_tensor[None], p=2).squeeze(0)
         # Always compute the short range coordination number for node feature 
-        cn1 = torch.sum(pdist1<=2.2, dim=1, keepdim=True).float()   # (N,1)
-        cn2 = torch.sum(pdist2<=2.2, dim=1, keepdim=True).float()   # (N,1) 
-        cn_diff = cn2-cn1
+        #cn1 = torch.sum(pdist1<=2.2, dim=1, keepdim=True).float()   # (N,1)
+        #cn2 = torch.sum(pdist2<=2.2, dim=1, keepdim=True).float()   # (N,1) 
+        #cn_diff = cn2-cn1
         
         # a shape of (Feature_size, X)
         x = torch.cat([ torch.tensor(Z[:,None], dtype=torch.float),
@@ -333,34 +332,30 @@ class Structure_feature:
         edge_attr2 = pdist2[edge_mask].unsqueeze(-1)    # output dim should be (E,1)
         edge_attr3 = edge_attr2 - edge_attr1    # Distance change from R to P. The output dim should be (E,1)
         
-        breaking = ((pdist1 < 1.8) & (pdist2 > 2.2))[edge_mask].float().unsqueeze(-1)
-        forming  = ((pdist1 > 2.2) & (pdist2 < 1.8))[edge_mask].float().unsqueeze(-1)
-        edge_attr4 = breaking + forming  # (E,1), bond breaking/formation flag
+        #breaking = ((pdist1 < 1.8) & (pdist2 > 2.2))[edge_mask].float().unsqueeze(-1)
+        #forming  = ((pdist1 > 2.2) & (pdist2 < 1.8))[edge_mask].float().unsqueeze(-1)
+        #edge_attr4 = breaking + forming  # (E,1), bond breaking/formation flag
         
         # Directional vector
-        u1 = pos1_tensor[edge_index[0]] - pos1_tensor[edge_index[1]] # (E,3)
-        u2 = pos2_tensor[edge_index[0]] - pos2_tensor[edge_index[1]]
-        du1 = torch.norm(u1, dim=1, keepdim=True) + 1e-9
-        du2 = torch.norm(u2, dim=1, keepdim=True) + 1e-9
-        u1 = u1 / du1
-        u2 = u2 / du2 
+        #u1 = pos1_tensor[edge_index[0]] - pos1_tensor[edge_index[1]] # (E,3)
+        #u2 = pos2_tensor[edge_index[0]] - pos2_tensor[edge_index[1]]
+        #du1 = torch.norm(u1, dim=1, keepdim=True) + 1e-9
+        #du2 = torch.norm(u2, dim=1, keepdim=True) + 1e-9
+        #u1 = u1 / du1
+        #u2 = u2 / du2 
         
         #edge_attr = torch.cat([edge_attr1, edge_attr2, edge_attr3, edge_attr4, u1, u2], dim=1)   # (E,?)
         edge_attr = edge_attr3
         
         
         # ---- TS information ----
-        if ts is not None:  # For prediction, this is ignored. For training, this provides the target
+        # For prediction, this is ignored. For training, this provides the target
+        if ts is not None:  
             pos3, _, _ = self.pad_or_truncate(ts)
             pos3_tensor =  torch.tensor(pos3, dtype=torch.float)
-            target_tensor = pos3_tensor - pos1_tensor  # like delta-learning. We implement this later.
-            try:
-                ener_ts = ts.get_potential_energy()
-            except:
-                ener_ts = 0
+            target_tensor = pos3_tensor - pos1_tensor  # delta-learning target
         else:
             target_tensor = None
-            ener_ts = 0
             
         if ts_guess is not None:  
             pos4, _, _ = self.pad_or_truncate(ts_guess)
@@ -368,24 +363,33 @@ class Structure_feature:
             x_guess = torch.cat([ torch.tensor(Z[:,None], dtype=torch.float), 
                                  pos4_tensor - pos1_tensor, pos4_tensor - pos2_tensor ], 
                                 dim=1)
-            try:
-                ener_ts_guess = ts_guess.get_potential_energy()
-            except:
-                ener_ts_guess = 0    
         else:
             x_guess = None
-            ener_ts_guess = 0  
 
         if ts is not None and ts_guess is not None:
             target_tensor_guess = pos3_tensor - pos4_tensor  # delta to add to TS_guess
         else:
             target_tensor_guess = None
 
+        # ---- energy information ----
+        if ener_reac is not None and ener_prod is not None:
+            x_ener = torch.tensor([ener_reac, ener_prod], dtype=torch.float)
+        else:
+            x_ener = None
+
+        if ener_ts is not None:
+            y_ener = torch.tensor(ener_ts, dtype=torch.float)
+        else:
+            y_ener = None
+
+        if ener_ts_guess is not None:
+            ener_ts_guess = torch.tensor(ener_ts_guess, dtype=torch.float)
         
         # ---- build batch vector (every node in this sample = 0) ----
         n_real = int(mask.sum())                              # number of real atoms       
         batch = torch.zeros(n_real, dtype=torch.long)         # all nodes belong to graph 0
         batch = F.pad(batch, (0, len(mask) - n_real), value=0)  # pad batch to Nmax so to_dense_batch works
+
 
         # ---- The final feature data ----
         data = Data(x = x, ## torch.tensor(x, dtype=torch.float),
@@ -394,9 +398,11 @@ class Structure_feature:
                     y = target_tensor,
                     mask = torch.tensor(mask, dtype=torch.bool),
                     batch = batch,
+                    # Energy
+                    x_ener = x_ener,
+                    y_ener = y_ener, 
+                    y_guess_ener = ener_ts_guess,
                     # For refining
-                    x_ener = torch.tensor([ener_r, ener_p], dtype=torch.float),  
-                    y_ener = torch.tensor(ener_ts, dtype=torch.float), 
                     x_guess = x_guess,
                     target_tensor_guess = target_tensor_guess,
                     )
@@ -405,18 +411,29 @@ class Structure_feature:
     # 2.1 Generate dataset
     def generate_dataset_representation(self, method=1):
         trajectory_features = []
-        for traj in self.active_trajectories:
+        for traj, ener in zip(self.active_trajectories, self.traj_energies):
             # atoms to feature
             if method==1:
-                feature = self.atoms_to_graph( traj[0], traj[2], traj[1] ) 
+                if len(traj)==3:
+                    feature = self.atoms_to_graph( traj[0], traj[2], ts=traj[1], energy=ener ) 
+                else:
+                    feature = self.atoms_to_graph( traj[0], traj[3], ts=traj[1], ts_guess=traj[2], energy=ener ) 
             else:
                 raise ValueError('Method setting not supported')
             trajectory_features.append( feature )
         self.trajectory_features = trajectory_features
-            
-    def generate_single_representation(self, input_reac, input_prod): # They are preprocessed
+         
+    # For prediction
+    # ---------- Same as generate_active_traj, but apply to only one traj. This is used during prediction when only R and P are known ----------
+    def generate_active_double_ends(self, input_reac, input_prod): 
+        active, center, R, t = self.compute_active_info(input_reac, input_prod, move_thr=0.2)
+        active_traj = self.apply_relative_vectors([input_reac, input_prod], active, center) 
+        active_traj = [ self.apply_R_and_t(f, R, t) for f in active_traj ]  # Final reac and prod
+        return active_traj[0], active_traj[1], active, center, R, t  # Preprocessed reac and prod is ready
+    
+    def generate_single_representation(self, input_reac, input_prod, ener_reac, ener_prod): # They are preprocessed
         # atoms to feature
-        feature = self.atoms_to_graph( input_reac, input_prod, None) 
+        feature = self.atoms_to_graph( input_reac, input_prod, ts=None) 
         feature.batch = torch.zeros(len(feature.x), dtype=torch.long)   # single graph
         return feature
             

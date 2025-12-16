@@ -70,7 +70,7 @@ class mGNN(nn.Module):
         return coord, mask, energy
     
 # ---------- refined model ----------
-class mGNN(nn.Module):
+class mGNN_refine(nn.Module):
     def __init__(self, node_in=7, hidden=64, edge_in=1, n_layer=3, max_feature_dim=64):
         super().__init__()
         self.embed = nn.Linear(node_in, hidden)  # Input layer

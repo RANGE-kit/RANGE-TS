@@ -25,7 +25,7 @@ parser.add_argument('--model',   type=str, help='model path', default='next-mast
 parser.add_argument('--swap_rp', type=str, help='if swap R and P position', default='off') # off, on, both
 args = parser.parse_args( )
 #args = parser.parse_args( ['--model', 'best_gnn-trans1x-f64-Ra3.0-AddRPswapped-Rg3.0-nsize1-hsize32-gen000.pt'] )
-print( args )
+print( 'Input args: ', args )
 
 """ --- data selection  -------- """
 structure_path = '../Converted_dataset/'
@@ -43,10 +43,9 @@ data_path21 = 'Colin_wb97xd3/'
 input_structure_path21 = structure_path + data_path21
 input_xyz21 = sorted([ os.path.join(input_structure_path21,f) for f in os.listdir(input_structure_path21) if '.xyz' in f ])
 
-
 # Final input: pick one
-#input_xyz , name_tag = input_xyz1 , 'trans1x'
-input_xyz , name_tag = input_xyz3 , 'oc20neb'
+input_xyz , name_tag = input_xyz1 , 'trans1x'
+#input_xyz , name_tag = input_xyz3 , 'oc20neb'
 #input_xyz , name_tag = [input_xyz1, input_xyz3] , 'bothset'
 #input_xyz , name_tag = input_xyz21 , 'colinb97'
 
