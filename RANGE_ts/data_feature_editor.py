@@ -82,7 +82,7 @@ class Structure_feature:
         self.file_names = file_names        # The name of trajectories from file ( full path )
 
     # ---------- For a 3-frame trajectory, find active atoms that changes from reactant to product, and their neighbors ----------
-    def compute_active_info(self, react: Atoms, prod: Atoms, move_thr: float = 0.2):
+    def compute_active_info(self, react: Atoms, prod: Atoms, move_thr):
         """
         Need to know, given react and prod, what are 
         (1) active: active atoms with certain order
@@ -150,7 +150,7 @@ class Structure_feature:
         return active, common_center, R, t
       
     # ---------- build transformation parameters for trajectories ----------
-    def compute_feature_lists(self, move_thr=0.2):
+    def compute_feature_lists(self, move_thr):
         active_list, rotation_list, center_list, translation_list = [], [], [], []
         energy_list = []
         for traj in self.trajectories:
@@ -291,14 +291,22 @@ class Structure_feature:
         return pos, atomic_nums, mask
     
     # 1.1 atom to graph
-    def atoms_to_graph(self, reac, prod, ts=None, ts_guess=None, 
-                       ener_reac=None, ener_prod=None, ener_ts=None, ener_ts_guess=None): 
+    def atoms_to_graph(self, 
+                       reac, prod, ts=None, ts_guess=None,  # Geometry
+                       ener_reac=None, ener_prod=None, ener_ts=None, ener_ts_guess=None):  # Energy
+        # Some parameters
+        r_cut=2.2
+        cn_cut=2.2
+        cn_sigma=0.3
+        
         # --- Atoms (active) to tensors ----
         pos1, Z, mask = self.pad_or_truncate(reac)
         pos2, _, _    = self.pad_or_truncate(prod)
+        mask = torch.tensor(mask, dtype=torch.bool)
         
         pos1_tensor = torch.tensor(pos1, dtype=torch.float)
         pos2_tensor = torch.tensor(pos2, dtype=torch.float)
+        Z = torch.tensor(Z[:,None], dtype=torch.float)
         
         center = (pos1_tensor + pos2_tensor)*0.5
         
@@ -309,22 +317,25 @@ class Structure_feature:
         pdist1 = torch.cdist(pos1_tensor[None], pos1_tensor[None], p=2).squeeze(0)
         pdist2 = torch.cdist(pos2_tensor[None], pos2_tensor[None], p=2).squeeze(0)
         # Always compute the short range coordination number for node feature 
-        #cn1 = torch.sum(pdist1<=2.2, dim=1, keepdim=True).float()   # (N,1)
-        #cn2 = torch.sum(pdist2<=2.2, dim=1, keepdim=True).float()   # (N,1) 
-        #cn_diff = cn2-cn1
+        #cn_R = torch.exp(-((pdist1 / cn_cut) ** 2)).sum(dim=1, keepdim=True)
+        #cn_P = torch.exp(-((pdist2 / cn_cut) ** 2)).sum(dim=1, keepdim=True)
+        #dCN  = cn_P - cn_R
         
         # a shape of (Feature_size, X)
-        x = torch.cat([ torch.tensor(Z[:,None], dtype=torch.float),
-                        center, pos1_tensor - center,
-                        #disp_length, disp, pos1_tensor,
-                        #cn1, cn2, cn_diff
-                        ], dim=1)
+        #x = torch.cat([ Z, center, center-pos1_tensor ], dim=1)
+        x = torch.cat([ Z, center, disp, disp_length ], dim=1)  # , cn_R, cn_P, dCN
         
-
+        
         # ---- graph edges: fully connected ≤ cutoff ----
+        # Real atoms, no dummy, and no self-pair
+        valid_atom_mask = mask.unsqueeze(0) & mask.unsqueeze(1)
+        N = valid_atom_mask.size(0)
+        non_self_mask = ~torch.eye(N, dtype=torch.bool, device=mask.device)
+        valid_pair_mask = valid_atom_mask & non_self_mask
+
         edge_mask1 = pdist1 <= self.cutoff_graph_neighbor
         edge_mask2 = pdist2 <= self.cutoff_graph_neighbor
-        edge_mask = torch.logical_or(edge_mask1,edge_mask2)  # either bonded in R or P
+        edge_mask = torch.logical_or(edge_mask1,edge_mask2) & valid_pair_mask # either bonded in R or P
          
         edge_index = dense_to_sparse(edge_mask)[0]    # output dim should be (2,E)  
         
@@ -332,9 +343,16 @@ class Structure_feature:
         edge_attr2 = pdist2[edge_mask].unsqueeze(-1)    # output dim should be (E,1)
         edge_attr3 = edge_attr2 - edge_attr1    # Distance change from R to P. The output dim should be (E,1)
         
-        #breaking = ((pdist1 < 1.8) & (pdist2 > 2.2))[edge_mask].float().unsqueeze(-1)
-        #forming  = ((pdist1 > 2.2) & (pdist2 < 1.8))[edge_mask].float().unsqueeze(-1)
-        #edge_attr4 = breaking + forming  # (E,1), bond breaking/formation flag
+        #edge_attr4 = (edge_attr2 + edge_attr1 )/2        
+        #edge_attr4 = ( (edge_attr3 > 0).float() - (edge_attr3 < 0).float() ) * (torch.abs(edge_attr3) > 0.8*edge_attr4).float()
+        #edge_attr3 = edge_attr3/(edge_attr4+0.01)
+
+        # ---------- bond forming / breaking by edge change label----------
+        edge_change = torch.zeros_like(edge_mask)  # No change in bond
+        edge_change[edge_mask1 & ~edge_mask2] = -0.5  # bond --> no bond
+        edge_change[edge_mask2 & ~edge_mask1] =  0.5  # no bond --> bond
+        edge_attr4 = edge_change[edge_mask].unsqueeze(-1)
+        #assert torch.all((edge_attr4 == -1) | (edge_attr4 == 0) | (edge_attr4 == 1))
         
         # Directional vector
         #u1 = pos1_tensor[edge_index[0]] - pos1_tensor[edge_index[1]] # (E,3)
@@ -344,9 +362,8 @@ class Structure_feature:
         #u1 = u1 / du1
         #u2 = u2 / du2 
         
-        #edge_attr = torch.cat([edge_attr1, edge_attr2, edge_attr3, edge_attr4, u1, u2], dim=1)   # (E,?)
-        edge_attr = edge_attr3
-        
+        #edge_attr = edge_attr3        
+        edge_attr = torch.cat([edge_attr3, edge_attr4 ], dim=1)   # (E,?) forming, breaking
         
         # ---- TS information ----
         # For prediction, this is ignored. For training, this provides the target
@@ -360,8 +377,7 @@ class Structure_feature:
         if ts_guess is not None:  
             pos4, _, _ = self.pad_or_truncate(ts_guess)
             pos4_tensor =  torch.tensor(pos4, dtype=torch.float)
-            x_guess = torch.cat([ torch.tensor(Z[:,None], dtype=torch.float), 
-                                 pos4_tensor - pos1_tensor, pos4_tensor - pos2_tensor ], 
+            x_guess = torch.cat([ Z, pos4_tensor - pos1_tensor, pos4_tensor - pos2_tensor ], 
                                 dim=1)
         else:
             x_guess = None
@@ -373,39 +389,42 @@ class Structure_feature:
 
         # ---- energy information ----
         if ener_reac is not None and ener_prod is not None:
-            x_ener = torch.tensor([ener_reac, ener_prod], dtype=torch.float)
+            e_diff = ener_prod - ener_reac
+            x_ener = torch.tensor([e_diff], dtype=torch.float)  # 1/(1+e_diff*10)
         else:
-            x_ener = None
+            x_ener = torch.tensor([0], dtype=torch.float)  # None
 
         if ener_ts is not None:
-            y_ener = torch.tensor(ener_ts, dtype=torch.float)
+            y_ener = ener_ts - (ener_prod+ener_reac)/2
+            y_ener = torch.tensor(y_ener, dtype=torch.float)
         else:
-            y_ener = None
+            y_ener = torch.tensor(0, dtype=torch.float) # None
 
         if ener_ts_guess is not None:
-            ener_ts_guess = torch.tensor(ener_ts_guess, dtype=torch.float)
+            y_guess_ener = torch.tensor(ener_ts_guess, dtype=torch.float)
+        else:
+            y_guess_ener = None
         
         # ---- build batch vector (every node in this sample = 0) ----
         n_real = int(mask.sum())                              # number of real atoms       
         batch = torch.zeros(n_real, dtype=torch.long)         # all nodes belong to graph 0
         batch = F.pad(batch, (0, len(mask) - n_real), value=0)  # pad batch to Nmax so to_dense_batch works
 
-
         # ---- The final feature data ----
         data = Data(x = x, ## torch.tensor(x, dtype=torch.float),
                     edge_index = edge_index,
                     edge_attr = edge_attr,
                     y = target_tensor,
-                    mask = torch.tensor(mask, dtype=torch.bool),
+                    mask = mask,
                     batch = batch,
                     # Energy
                     x_ener = x_ener,
                     y_ener = y_ener, 
-                    y_guess_ener = ener_ts_guess,
-                    # For refining
+                    # For refining part
                     x_guess = x_guess,
-                    target_tensor_guess = target_tensor_guess,
+                    #y_guess = target_tensor_guess,
                     )
+
         return  data
     
     # 2.1 Generate dataset
@@ -414,30 +433,47 @@ class Structure_feature:
         for traj, ener in zip(self.active_trajectories, self.traj_energies):
             # atoms to feature
             if method==1:
-                if len(traj)==3:
-                    feature = self.atoms_to_graph( traj[0], traj[2], ts=traj[1], energy=ener ) 
+                g_R, g_P = traj[0], traj[-1]
+                e_R, e_P = ener[0], ener[-1]
+                g_TS = traj[1]
+                e_TS = ener[1]
+                if len(traj)==4:
+                    g_TS_guess = traj[2]
+                    e_TS_guess = ener[2]
                 else:
-                    feature = self.atoms_to_graph( traj[0], traj[3], ts=traj[1], ts_guess=traj[2], energy=ener ) 
+                    g_TS_guess = None
+                    e_TS_guess = None  
+                feature = self.atoms_to_graph( reac=g_R, prod=g_P, ts=g_TS, ts_guess=g_TS_guess, 
+                                              ener_reac=e_R, ener_prod=e_P, ener_ts=e_TS, ener_ts_guess=e_TS_guess)
             else:
                 raise ValueError('Method setting not supported')
             trajectory_features.append( feature )
         self.trajectory_features = trajectory_features
          
-    # For prediction
-    # ---------- Same as generate_active_traj, but apply to only one traj. This is used during prediction when only R and P are known ----------
-    def generate_active_double_ends(self, input_reac, input_prod): 
-        active, center, R, t = self.compute_active_info(input_reac, input_prod, move_thr=0.2)
-        active_traj = self.apply_relative_vectors([input_reac, input_prod], active, center) 
-        active_traj = [ self.apply_R_and_t(f, R, t) for f in active_traj ]  # Final reac and prod
-        return active_traj[0], active_traj[1], active, center, R, t  # Preprocessed reac and prod is ready
-    
-    def generate_single_representation(self, input_reac, input_prod, ener_reac, ener_prod): # They are preprocessed
-        # atoms to feature
-        feature = self.atoms_to_graph( input_reac, input_prod, ts=None) 
+    # 2.2 For prediction
+    # ---------- Input are raw. This is used during prediction when only R and P are known at the begining ---------- #
+    def generate_single_representation(self, reac, prod, ts_guess=None, ener_reac=None, ener_prod=None, ener_ts_guess=None):
+        # First, get preprocessing information
+        active, center, R, t = self.compute_active_info(reac, prod, move_thr=0.3) # Same as generate_active_traj, but apply to only one traj. 
+        if ts_guess is not None:
+            traj = [reac, ts_guess, prod]
+        else:
+            traj = [reac, prod]
+        active_traj = self.apply_relative_vectors(traj, active, center) 
+        active_traj = [ self.apply_R_and_t(f, R, t) for f in active_traj ]  # Final geometries
+        # Then, get feature data
+        g_R, g_P = active_traj[0], active_traj[-1]
+        if len(active_traj)==3: # with TS guess
+            g_TS_guess = active_traj[1]
+        else:
+            g_TS_guess = None
+        feature = self.atoms_to_graph( reac=g_R, prod=g_P, ts=None, ts_guess=g_TS_guess,
+                                      ener_reac=ener_reac, ener_prod=ener_prod, ener_ts=None, ener_ts_guess=ener_ts_guess)
         feature.batch = torch.zeros(len(feature.x), dtype=torch.long)   # single graph
-        return feature
-            
-           
+        
+        return feature, g_R, g_P, g_TS_guess, active, center, R, t 
+    
+    
 '''
     # ---------- molecule to rgbA ----------
     def atoms_to_rgbA(self, mol: Atoms, scalers: dict) -> np.ndarray:

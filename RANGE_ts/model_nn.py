@@ -8,12 +8,12 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch_geometric.nn import MessagePassing, global_mean_pool
+from torch_geometric.nn import MessagePassing, GlobalAttention
 from torch_geometric.utils import to_dense_batch, softmax, scatter 
 
 
 """
-GNN message passing - baseline
+GNN message passing - baseline model
 """
 # ---------- layer ----------
 class mGNNLayer(MessagePassing):
@@ -46,7 +46,7 @@ class mGNNLayer(MessagePassing):
 
 # ---------- model ----------
 class mGNN(nn.Module):
-    def __init__(self, node_in=7, hidden=64, edge_in=1, n_layer=3, max_feature_dim=64):
+    def __init__(self, node_in=8, edge_in=2, hidden=64, n_layer=3, max_feature_dim=64):
         super().__init__()
         self.embed = nn.Linear(node_in, hidden)  # Input layer
         self.layers = nn.ModuleList([mGNNLayer(hidden, edge_in, hidden) for _ in range(n_layer)])
@@ -59,51 +59,171 @@ class mGNN(nn.Module):
         for layer in self.layers:
             h = h + layer(h, edge_index, edge_attr)   # residual
         coord = self.out(h)                            # (N, 3)  (sparse)
-                    
         # ---- reshape to dense (B, Nmax, 3) for masked loss ----
         coord, mask = to_dense_batch(coord, data.batch, max_num_nodes=self.nmax)
         mask = data.mask.reshape(mask.shape)
-        
-        # ---- energy branch disabled now. For future implementation ----
+        # ---- energy branch disabled now. ----
         energy = None
         
         return coord, mask, energy
     
-# ---------- refined model ----------
-class mGNN_refine(nn.Module):
-    def __init__(self, node_in=7, hidden=64, edge_in=1, n_layer=3, max_feature_dim=64):
+# ---------- Energy model ----------
+class mGNN_e(nn.Module):
+    def __init__(self, node_in=11, edge_in=5, hidden=64, n_layer=3, max_feature_dim=64):
         super().__init__()
         self.embed = nn.Linear(node_in, hidden)  # Input layer
         self.layers = nn.ModuleList([mGNNLayer(hidden, edge_in, hidden) for _ in range(n_layer)])
-        self.out = nn.Linear(hidden, 3)          # Output layer: predict (dx, dy, dz)
-        self.nmax = max_feature_dim
-        # energy branch
+        self.pool = GlobalAttention( gate_nn=nn.Sequential( nn.Linear(hidden, hidden), nn.SiLU(), nn.Linear(hidden, 1) ) )
         self.energy_mlp = nn.Sequential(
-            nn.Linear(hidden + 3 + 2, hidden),  # pooled_h + coord + ER/EP
-            nn.SiLU(),
-            nn.Linear(hidden, hidden),
-            nn.SiLU(),
-            nn.Linear(hidden, 1)
+            nn.Linear(hidden + 1, hidden), nn.SiLU(), nn.Linear(hidden, hidden), nn.SiLU(), nn.Linear(hidden, 1)
             )
+        self.nmax = max_feature_dim
 
     def forward(self, data):
-        x, edge_index, edge_attr = data.x_guess, data.edge_index, data.edge_attr
+        x, edge_index, edge_attr, batch = data.x_guess, data.edge_index, data.edge_attr, data.batch
         h = self.embed(x)
         for layer in self.layers:
             h = h + layer(h, edge_index, edge_attr)   # residual
-        coord = self.out(h)                            # (N, 3)  (sparse)
-                    
-        # ---- reshape to dense (B, Nmax, 3) for masked loss ----
-        coord, mask = to_dense_batch(coord, data.batch, max_num_nodes=self.nmax)
-        mask = data.mask.reshape(mask.shape)
+        h_global = self.pool(h, batch)  # Pool to graph-level embedding. Shape: (B, hidden)
         
-        # ---- energy branch disabled now. For future implementation ----
-        h_pooled = global_mean_pool(h, data.batch)  # global pooled graph representation. Shape (B, hidden)
-        coord_pooled = coord.mean(dim=1) # one representative refined coordinate per graph. Use the mean or the TS reaction center atom. Shape (B, 3)
-        x_ener = torch.cat([h_pooled, coord_pooled, data.x_ener], dim=-1)
-        energy = self.energy_mlp(x_ener)
+        # Concatenate energetic features
+        x_ener = data.x_ener.view(-1, 1)
+        energy_input = torch.cat([h_global, x_ener], dim=-1)
+        
+        energy = self.energy_mlp(energy_input).squeeze(-1)
+        
+        # ---- geometry branch disabled now. ----
+        coord, mask = None, None
         
         return coord, mask, energy
+
+
+"""
+Training parts
+"""
+# ---------- atom overlap penalty ----------
+def clash_penalty(pred, mask, min_sep=0.8, steepness=2):
+    B, N, _ = pred.shape
+    # 1. pairwise distances  (out-of-place)
+    D = torch.cdist(pred, pred)                           # (B,N,N)
+
+    # 2. mask out diagonal and padded atoms
+    eye = torch.eye(N, device=pred.device, dtype=torch.bool)
+    m = mask.unsqueeze(1) * mask.unsqueeze(2)           # (B,N,N)
+    D = D.masked_fill(eye, 1e3)                           # NOT in-place
+
+    # 3. penalty
+    too_close = F.relu(min_sep - D)
+    penalty = (too_close ** steepness * m).sum() / m.sum().clamp(min=1)
+    return penalty
+
+# ---------- masked loss ----------
+def masked_loss(ts_pred, mask, ener_pred, data, energy_ignored=True, lambda_clash=0.01, alpha_disp=0.2, alpha_energy=1 ):
+    # The target TS geometry term, no energy
+    
+    if ts_pred is not None:  # Fresh geometry prediction
+        tgt_dense, _ = to_dense_batch(data.y, data.batch, max_num_nodes=mask.size(1))         
+        # What to compare for geometry
+        delta_g = tgt_dense - ts_pred     
+
+        # MAE
+        mae_per_node = torch.mean(torch.abs(delta_g), dim=-1)  # (B,N)
+        mae_masked = (mae_per_node*mask).sum() / mask.sum()   # masked loss in this batch
+    
+        # RMSE
+        mse_per_node = torch.mean(delta_g**2, dim=-1)  # (B,N)
+        mse_masked = (mse_per_node*mask).sum() / mask.sum()  
+        rmse_masked = torch.sqrt(mse_masked)
+
+        # Displacement corrected, weighted RMSE:
+        #disp_dense, _ = to_dense_batch(data.x[:, 1:2], data.batch, max_num_nodes=mask.size(1))     # The displacement from reac to prod. Shape (B,Nmax,1)
+        #mean_disp = disp_dense.mean(dim=1, keepdim=True) + 1e-8
+        w = 1.0 #+ alpha_disp * (disp_dense / mean_disp)    # weight = 1 + alpha * disp / mean(disp)
+        mse_w = (w * mse_per_node * mask).sum() / mask.sum()
+        wrmse_masked = torch.sqrt(mse_w)
+
+        # Overlap penalty
+        if lambda_clash > 0:
+            clash = clash_penalty(ts_pred, mask) * lambda_clash
+            mae_masked = mae_masked + clash
+            rmse_masked = rmse_masked + clash
+            wrmse_masked = wrmse_masked + clash
+        
+    # Energy term (for refining)
+    elif ener_pred is not None:
+        delta_e = ener_pred - data.y_ener
+        # MAE, RMSE, WRMSE
+        E_mae = torch.mean(torch.abs(delta_e))  
+        E_mse = torch.mean(delta_e**2) 
+        E_rmse = torch.sqrt(E_mse)
+        # Add to the total loss
+        mae_masked = E_mae*alpha_energy
+        rmse_masked = E_rmse*alpha_energy
+        wrmse_masked = E_rmse*alpha_energy
+        
+    else:
+        raise ValueError("Something is wrong")
+        
+    return mae_masked, rmse_masked, wrmse_masked
+
+# ---------- train / val ----------
+def train_epoch(model, loader, optimizer, device, energy_ignored=True):
+    model.train()
+    total_mae, total_rmse, total_wrmse = 0., 0., 0.
+    for n, data in enumerate(loader):
+        data = data.to(device)
+        optimizer.zero_grad()
+        pred, mask, pred_ener = model(data)
+        loss_mae, loss_rmse, loss_wrmse = masked_loss(pred, mask, pred_ener, data, energy_ignored)
+        loss_rmse.backward()
+        nn.utils.clip_grad_norm_(model.parameters(), 5.0)  # stabilizes training and reduces RMSE variance.
+        optimizer.step()
+        total_mae += loss_mae.item() 
+        total_rmse += loss_rmse.item() 
+        total_wrmse += loss_wrmse.item() 
+    return total_mae/len(loader) , total_rmse/len(loader), total_wrmse/len(loader)
+
+def validate(model, loader, device, energy_ignored=True):
+    model.eval()
+    total_mae, total_rmse, total_wrmse = 0., 0., 0.
+    with torch.no_grad():
+        for data in loader:
+            data = data.to(device)
+            pred, mask, pred_ener = model(data)
+            loss_mae, loss_rmse, loss_wrmse = masked_loss(pred, mask, pred_ener, data, energy_ignored)
+            total_mae += loss_mae.item() 
+            total_rmse += loss_rmse.item() 
+            total_wrmse += loss_wrmse.item() 
+    return total_mae/len(loader) , total_rmse/len(loader), total_wrmse/len(loader)
+
+# ---------- split ----------
+from sklearn.model_selection import train_test_split
+
+def split_data(data_list, test_size=0.2, val_size=0.2, seed=42, input_format=[None] ):
+    if isinstance(input_format[0], list):  # if input is a list of data_list
+        train, val, test = [],[],[]
+        sub_size = [0]+[ len(d) for d in input_format ] # the length of each sub-set
+        sub_size = np.cumsum( sub_size )
+        for n in range(len(sub_size)-1):
+            idx_head = sub_size[n]
+            idx_tail = sub_size[n+1]
+            d_list = data_list[idx_head:idx_tail]
+            train_val_part, test_part = train_test_split(d_list, test_size=test_size, random_state=seed)
+            train_part, val_part = train_test_split(train_val_part, test_size=val_size/(1-test_size), random_state=seed)
+            train += train_part
+            val += val_part 
+            test += test_part 
+    else:  # if input is a list of data already
+        train_val, test = train_test_split(data_list, test_size=test_size, random_state=seed)
+        train, val = train_test_split(train_val, test_size=val_size/(1-test_size), random_state=seed)
+    
+    output = dict(train_data=train, val_data=val, test_data=test)
+    return output
+
+
+"""
+Backup codes
+"""
 
 """
 Attention GNN
@@ -279,117 +399,3 @@ class eGNN(nn.Module):
         mask = data.mask.reshape(mask.shape)
 
         return coord, mask, None
-
-
-"""
-Training parts
-"""
-# ---------- atom overlap penalty ----------
-def clash_penalty(pred, mask, min_sep=0.8, steepness=2):
-    B, N, _ = pred.shape
-    # 1. pairwise distances  (out-of-place)
-    D = torch.cdist(pred, pred)                           # (B,N,N)
-
-    # 2. mask out diagonal and padded atoms
-    eye = torch.eye(N, device=pred.device, dtype=torch.bool)
-    m = mask.unsqueeze(1) * mask.unsqueeze(2)           # (B,N,N)
-    D = D.masked_fill(eye, 1e3)                           # NOT in-place
-
-    # 3. penalty
-    too_close = F.relu(min_sep - D)
-    penalty = (too_close ** steepness * m).sum() / m.sum().clamp(min=1)
-    return penalty
-
-# ---------- masked loss ----------
-def masked_loss(pred, tgt, mask, batch, x, ener_pred, ener_tgt, energy_ignored=True, lambda_clash=0.0, alpha_disp=0.2 ):
-    tgt_dense, _ = to_dense_batch(tgt, batch, max_num_nodes=mask.size(1))
-    
-    #cent_dense, _ = to_dense_batch(x[:, 1:4], batch, max_num_nodes=mask.size(1)) # The interpolated center of reac and prod Shape (B,Nmax,3)
-    delta_true = tgt_dense #- cent_dense
-    delta_pred = pred #- cent_dense
-    
-    # MAE
-    mae_per_node = torch.mean(torch.abs(delta_pred - delta_true), dim=-1)  # (B,N)
-    mae_masked = (mae_per_node*mask).sum() / mask.sum()   # masked loss in this batch
-    
-    # RMSE
-    mse_per_node = torch.mean((delta_pred - delta_true)**2, dim=-1)  # (B,N)
-    mse_masked = (mse_per_node*mask).sum() / mask.sum()  
-    rmse_masked = torch.sqrt(mse_masked)
-
-    # Displacement corrected, weighted RMSE:
-    disp_dense, _ = to_dense_batch(x[:, 1:2], batch, max_num_nodes=mask.size(1))     # The displacement from reac to prod. Shape (B,Nmax,1)
-    mean_disp = disp_dense.mean(dim=1, keepdim=True) + 1e-8
-    w = 1.0 #+ alpha_disp * (disp_dense / mean_disp)    # weight = 1 + alpha * disp / mean(disp)
-    
-    mse_w = (w * mse_per_node * mask).sum() / mask.sum()
-    wrmse_masked = torch.sqrt(mse_w)
-
-    # Overlap penalty
-    if lambda_clash > 0:
-        clash = clash_penalty(pred, mask) * lambda_clash
-        mae_masked = mae_masked + clash
-        rmse_masked = rmse_masked + clash
-        wrmse_masked = wrmse_masked + clash
-    
-    # Energy term
-    #if not energy_ignored:
-    #    ener_tgt_dense, _ = to_dense_batch(ener_tgt, batch, max_num_nodes=mask.size(1))
-    #    ener_pred - ener_tgt_dense
-        
-    return mae_masked, rmse_masked, wrmse_masked
-
-# ---------- train / val ----------
-def train_epoch(model, loader, optimizer, device, energy_ignored=True):
-    model.train()
-    total_mae, total_rmse, total_wrmse = 0., 0., 0.
-    for n, data in enumerate(loader):
-        data = data.to(device)
-        optimizer.zero_grad()
-        pred, mask, pred_ener = model(data)
-        loss_mae, loss_rmse, loss_wrmse = masked_loss(pred, data.y, mask, data.batch, data.x, pred_ener, data.y_ener, energy_ignored)
-        loss_rmse.backward()
-        nn.utils.clip_grad_norm_(model.parameters(), 5.0)  # stabilizes training and reduces RMSE variance.
-        optimizer.step()
-        total_mae += loss_mae.item() 
-        total_rmse += loss_rmse.item() 
-        total_wrmse += loss_wrmse.item() 
-    return total_mae/len(loader) , total_rmse/len(loader), total_wrmse/len(loader)
-
-def validate(model, loader, device, energy_ignored=True):
-    model.eval()
-    total_mae, total_rmse, total_wrmse = 0., 0., 0.
-    with torch.no_grad():
-        for data in loader:
-            data = data.to(device)
-            pred, mask, pred_ener = model(data)
-            loss_mae, loss_rmse, loss_wrmse = masked_loss(pred, data.y, mask, data.batch, data.x, pred_ener, data.y_ener, energy_ignored)
-            total_mae += loss_mae.item() 
-            total_rmse += loss_rmse.item() 
-            total_wrmse += loss_wrmse.item() 
-    return total_mae/len(loader) , total_rmse/len(loader), total_wrmse/len(loader)
-
-# ---------- split ----------
-from sklearn.model_selection import train_test_split
-
-def split_data(data_list, test_size=0.2, val_size=0.2, seed=42, input_format=[None] ):
-    if isinstance(input_format[0], list):  # if input is a list of data_list
-        train, val, test = [],[],[]
-        sub_size = [0]+[ len(d) for d in input_format ] # the length of each sub-set
-        sub_size = np.cumsum( sub_size )
-        for n in range(len(sub_size)-1):
-            idx_head = sub_size[n]
-            idx_tail = sub_size[n+1]
-            d_list = data_list[idx_head:idx_tail]
-            train_val_part, test_part = train_test_split(d_list, test_size=test_size, random_state=seed)
-            train_part, val_part = train_test_split(train_val_part, test_size=val_size/(1-test_size), random_state=seed)
-            train += train_part
-            val += val_part 
-            test += test_part 
-    else:  # if input is a list of data already
-        train_val, test = train_test_split(data_list, test_size=test_size, random_state=seed)
-        train, val = train_test_split(train_val, test_size=val_size/(1-test_size), random_state=seed)
-    
-    output = dict(train_data=train, val_data=val, test_data=test)
-    return output
-

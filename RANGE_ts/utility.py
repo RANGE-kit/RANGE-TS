@@ -7,7 +7,7 @@ Created on Mon Sep 22 09:57:00 2025
 
 
 import numpy as np
-import torch
+#import torch
 
 from ase.geometry import find_mic
 from ase.db import connect

@@ -5,7 +5,7 @@ Created on Mon Sep 22 09:57:00 2025
 @author: d2j
 """
 from RANGE_ts.data_feature_editor import Structure_feature
-from RANGE_ts.model_nn import mGNN, aGNN, eGNN, train_epoch, validate, split_data
+from RANGE_ts.model_nn import train_epoch, validate, split_data
 from RANGE_ts.utility import determine_model_name, structure_average, structure_difference
 
 import matplotlib.pyplot as plt
@@ -55,7 +55,7 @@ class GNNtrainer:
     def prepare_data(self, if_rp_swap_included=False):
         if if_rp_swap_included:
             self.data_tag = self.data_tag.replace('noRPswapped', 'AddRPswapped')
-        self.output_data_path = '../Saved_feature-' +self.data_tag+ '.pkl'
+        self.output_data_path = 'Saved_feature-' +self.data_tag+ '.pkl'
         
         # Initialize feature from scratch and save/update feature instance
         if not os.path.exists(self.output_data_path):
@@ -63,7 +63,7 @@ class GNNtrainer:
             struct_feat = Structure_feature(max_feature_dim=self.feature_size, 
                                             cutoff_active_atoms=self.cutoff_active, cutoff_graph_neighbor=self.cutoff_graph)
             struct_feat.load_trajectories(self.data_file_list, if_rp_swap_included=if_rp_swap_included)        # load traj
-            struct_feat.compute_feature_lists(move_thr=0.2) # compute manipulation info
+            struct_feat.compute_feature_lists(move_thr=0.3) # compute manipulation info
             struct_feat.generate_active_traj(output_data_path=None)  # generate represetative traj (active traj)
             struct_feat.generate_dataset_representation()   # generate representation (e.g. graph)
             # Write to file for re-use
@@ -71,7 +71,7 @@ class GNNtrainer:
                 pickle.dump(struct_feat, f1)
         else:
             # Or load feature 
-            print('--> Laoding feature process...')
+            print('--> loading feature process...')
             with open(self.output_data_path, "rb") as f1:
                 struct_feat = pickle.load(f1) 
         self.struct_feat = struct_feat
@@ -86,7 +86,7 @@ class GNNtrainer:
         self.test_loader  = DataLoader(data_splits['test_data'],  batch_size=self.batch_size, shuffle=True)
         
     # Model builder or loader
-    def prepare_model(self, force_lr=None, force_weight_decay=None):
+    def prepare_model(self, nn_GNN, force_lr=None, force_weight_decay=None):
         model_pt_header = f"best_gnn-{self.data_tag}-Rg{self.cutoff_graph}-nsize{self.n_layer}-hsize{self.hidden_layer_size}"
         self.current_model_pt, self.model_pt = determine_model_name(model_pt_header, ignore_existing=False)
         self.best = 1e3
@@ -97,7 +97,7 @@ class GNNtrainer:
             self.best = 1e4
             print("--> Forced restart from master model")
             
-        nn_GNN = mGNN
+        # nn_GNN = mGNN
         if self.current_model_pt is None:
             print("--> Initialize ML model...")
             self.start_epoch = 1
@@ -135,19 +135,20 @@ class GNNtrainer:
         print(f"  Total num of parameters: {total_num_para}")
         
     # train model
-    def train_model(self, patience_max=20, if_plot_lr=False):
+    def train_model(self, patience_max=20, energy_ignored=True, if_plot_lr=False):
         print( f'--> Start training using {self.device} ... Model will be saved to {self.model_pt}' )
         performance_track = []
         patience = 0 # early stop counter
         
         for epoch in range(self.start_epoch, self.max_epochs + 1):
-            tr_mae, tr_rmse, tr_wrmse = train_epoch(self.model, self.train_loader, self.opt, self.device)
-            vl_mae, vl_rmse, vl_wrmse = validate(self.model, self.val_loader, self.device)                        
+            tr_mae, tr_rmse, tr_wrmse = train_epoch(self.model, self.train_loader, self.opt, self.device, energy_ignored)
+            vl_mae, vl_rmse, vl_wrmse = validate(self.model, self.val_loader, self.device, energy_ignored)                        
             target_loss = vl_rmse
             self.sched.step( target_loss )
             
-            print(f"Epoch {epoch:03d} | "
-                  f"train&val MAE/RMSE/WRMSE(Å):  {tr_mae:.5f}, {vl_mae:.5f} | {tr_rmse:.5f} {vl_rmse:.5f} | {tr_wrmse:.5f} {vl_wrmse:.5f}")
+            if epoch==self.start_epoch or epoch%10==0:
+                print(f"Epoch {epoch:03d} | "
+                      f"train&val MAE/RMSE/WRMSE(Å):  {tr_mae:.5f}, {vl_mae:.5f} | {tr_rmse:.5f} {vl_rmse:.5f} | {tr_wrmse:.5f} {vl_wrmse:.5f}")
             performance_track.append( [ epoch, tr_mae, vl_mae, tr_rmse, vl_rmse, tr_wrmse, vl_wrmse ] )
             
             if target_loss < self.best:
@@ -206,17 +207,10 @@ class GNNpredictor:
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         
         # Settings from args
-        self.feature_size = args.feature
         self.current_model_pt = args.model
-        self.cutoff_active = args.cutoff_active
-        self.cutoff_graph = args.cutoff_graph
         self.swap_rp = {'off':0,'on':1,'both':2,}[args.swap_rp]
-        
         self.log_file = []  # everything to be logged is added here
         
-        # Feature generation ready
-        self.struct_feat = Structure_feature(max_feature_dim=self.feature_size, 
-                                        cutoff_active_atoms=self.cutoff_active, cutoff_graph_neighbor=self.cutoff_graph)
         # Find trained model
         self.current_model_pts = None
         if isinstance(self.current_model_pt, list):# ensemble model approach: a  list of models
@@ -231,9 +225,9 @@ class GNNpredictor:
                 raise ValueError(f'Model path {self.current_model_pt} cannot be used properly.')
     
     # Load a trained model
-    def load_model(self):
+    def load_model(self, nn_GNN):
         print(f"Read ML model from {self.current_model_pt} ")
-        nn_GNN = mGNN
+        #nn_GNN = mGNN
         ckpt = torch.load(self.current_model_pt, map_location=self.device)
         self.model = nn_GNN(**ckpt["hp"]).to(self.device)
         self.model.load_state_dict( ckpt["model_state"] )
@@ -249,13 +243,28 @@ class GNNpredictor:
                 total_num_para += param.numel()
         print(f"Total num of parameters: {total_num_para}")
         self.log_file.append( f"Total num of parameters: {total_num_para} \n" )
+        
+        
+        state_dict = ckpt["model_state"]
+        n_params = sum(v.numel() for v in state_dict.values())
+        print(f"Total parameters (trainable + frozen): {n_params:,}")
+        
+        # Also load the feature generation setting        
+        self.feature_size = ckpt["feature_size"]
+        self.cutoff_active = ckpt["cutoff_active"]
+        self.cutoff_graph = ckpt["cutoff_graph"]       
+        self.struct_feat = Structure_feature(max_feature_dim=self.feature_size, 
+                                        cutoff_active_atoms=self.cutoff_active, cutoff_graph_neighbor=self.cutoff_graph)
+        
     # Load a list of trained model ensemble   
-    def load_models(self):
+    def load_models(self, nn_GNN):
         self.models = []
+        self.struct_feats = [] 
         for pt in self.current_model_pts:
             self.current_model_pt = pt
-            self.load_model()
+            self.load_model(nn_GNN)
             self.models.append( self.model )
+            self.struct_feats.append(self.struct_feat)
         
     # Load the data to be computed
     def load_data(self, data_file_list, data_tag, mode='dataset'):
@@ -279,154 +288,221 @@ class GNNpredictor:
             self.output_db_header += "PR_"
         elif self.swap_rp==2:
             self.output_db_header += "BothRP_"
-            
-    # Compute one case
-    def compute_ts(self, input_reac, input_prod, input_ts_true=None, input_ts_guess=None ):
-        # Energy
-        energies = []
-        for f in [input_reac,input_ts_true,input_ts_guess,input_prod]:
-            try: 
-                e = f.get_potential_energy()
-            except:
-                e = None
-            energies.append( e )
 
-        # Data preparation
-        active_reac, active_prod, active, center, R, t = self.struct_feat.generate_active_double_ends(input_reac,input_prod) # preprocess
-        data = self.struct_feat.generate_single_representation(active_reac, active_prod, energies[0], energies[-1] ) # to graph feature
+    def read_a_single_data_item(self, data_input):
+        # The geometry part
+        if self.data_mode == 0: # Reading for a dataset files
+            input_traj = read(str(data_input), index=":")
+            if len(input_traj)==3: 
+                reac, ts_true, prod = input_traj
+                ts_guess = None
+            elif len(input_traj)==4:
+                reac, ts_true, ts_guess, prod = input_traj
+            else:
+                raise ValueError('Input trajectory length is not proper')
+        elif self.data_mode == 10 or self.data_mode == 11: # Read a list of file/traj for new prediction
+            if self.data_mode == 10:
+                input_traj = read(str(data_input), index=":")
+            else:
+                input_traj = data_input[:]
+            ts_true = None
+            
+            if len(input_traj)==2: 
+                reac, prod = input_traj
+                ts_guess = None
+            elif len(input_traj)==3: 
+                reac, prod, ts_guess = input_traj
+        data_item = [reac, prod, ts_true, ts_guess] 
+        # The energy part
+        energies = []
+        for atoms in data_item:
+            try:
+                e = atoms.get_potential_energy()
+            except:
+                e = None 
+            energies.append( e )
+        return  data_item + energies 
+    
+    # Define how to get the TS based on RP mode
+    def predict_ts(self, data_item ):
+        if self.swap_rp==0:
+            predicted_ts, predicted_ener, active = self.compute_ts( data_item, 0 )
+        elif self.swap_rp==1:
+            predicted_ts, predicted_ener, active = self.compute_ts( data_item, 1 )
+        elif self.swap_rp==2:
+            p1, e1, active = self.compute_ts(data_item, 0)
+            p2, e2, _ = self.compute_ts(data_item, 1)
+            predicted_ts = structure_average( [p1, p2] )
+            predicted_ener = None #(e1+e2)/2
+        return predicted_ts, predicted_ener, active         
+            
+    # Compute one TS based on input structure
+    def compute_ts(self, data_item, RP_order ):
+        if RP_order==0:
+            reac, prod, ts_true, ts_guess, ener_reac, ener_prod, ener_ts_true, ener_ts_guess = data_item            
+        elif RP_order==1:
+            prod, reac, ts_true, ts_guess, ener_prod, ener_reac, ener_ts_true, ener_ts_guess = data_item   
+
+        # Data preparation to graph feature
+        data, active_R, active_P, active_TS_guess, active, center, R, t = self.struct_feat.generate_single_representation(  reac, prod, ts_guess, ener_reac, ener_prod, ener_ts_guess )            
         n_real = int(data.mask.sum())     # remove padding → (n_real, 3)
         # The forward pass of ML
         with torch.no_grad():
             d = data.to(self.device)
             pred_coord_dense, _ , pred_ener = self.model(d)       # (1, feature_size, 3)
-            pred_pos = pred_coord_dense[0, :n_real].cpu().numpy()        # The read atoms in the output (delta to active reac/prod center)
+            if pred_coord_dense is not None:
+                pred_pos = pred_coord_dense[0, :n_real].cpu().numpy()        # The read atoms in the output
+            else:
+                pred_pos = None
+                
+        if pred_pos is not None:  # TS geometry prediction to generate TS guess
+            if ts_guess is None:  # Make the TS structure without guess
+                active_ts = active_R.copy()
+                active_ts.positions = pred_pos + active_R.positions #+ active_prod.positions)/2    # The real coord of active TS 
+                active_ts = self.struct_feat.reverse_R_and_t(active_ts, R, t)  # Reverse the preprocess for TS structure
+                #  Write TS back in ASE
+                ts_pred = reac.copy()    # The original structure system
+                ts_pred.positions = (reac.get_positions() + prod.get_positions())/2.0 # The center point (interpolation of reac/prod)
+                ts_pred.positions[active] = active_ts.get_positions()   # Update active atom coord
             
-        # Make the TS structure
-        active_ts = active_reac.copy()
-        # Interpolation of reac and product should be added, if needed
-        active_ts.positions = pred_pos + active_reac.positions #+ active_prod.positions)/2    # The real coord of active TS 
-        ts = self.struct_feat.reverse_R_and_t(active_ts, R, t)  # Reverse the preprocess for TS structure
-        
-        #  Write TS back in ASE
-        ts_pred = input_reac.copy()    # The original structure system
-        ts_pred.positions = (input_reac.get_positions() + input_prod.get_positions())/2.0 # The center point (interpolation of reac/prod)
-        ts_pred.positions[active] = ts.get_positions()   # Update active atom coord
-        
-        # In the active space:
-        if input_ts_true is not None:
-            active_traj_true = self.struct_feat.apply_relative_vectors([input_reac,input_ts_true,input_prod], active, center)  #
-            active_traj_true = [ self.struct_feat.apply_R_and_t(f, R, t) for f in active_traj_true ]  # Final 
-            active_traj_true = active_traj_true[1]  # Only keep TS here
+            else:  # Make the TS structure with guess
+                active_ts = active_TS_guess.copy()
+                active_ts.positions = pred_pos + active_TS_guess.positions
+                active_ts = self.struct_feat.reverse_R_and_t(active_ts, R, t)    
+                ts_pred = ts_guess.copy()
+                ts_pred.positions[active] = active_ts.get_positions()  
+            ts_energy = None
+        elif pred_ener is not None: # Energy
+            ts_energy = pred_ener + (ener_prod + ener_reac)/2
+            ts_pred = None
         else:
-            active_traj_true = None
-            
-        # Energy
-
-        return ts_pred #, active, active_ts, active_traj_true] # the final TS, and the active list of atoms, and the comparison of pred/true active TS
+            raise ValueError("TS is not predicted.")
+        
+        return ts_pred, ts_energy, active
     
-    # Compute based on RP mode
-    def predict_ts(self, reac, prod, ts, ts_guess):
-        if self.swap_rp==0:
-            predicted_ts, predicted_ener = self.compute_ts(reac, prod, ts, ts_guess)
-        elif self.swap_rp==1:
-            predicted_ts, predicted_ener = self.compute_ts(prod, reac, ts, ts_guess)
-        elif self.swap_rp==2:
-            p1, e1 = self.compute_ts(reac, prod, ts, ts_guess)
-            p2, e2 = self.compute_ts(prod, reac, ts, ts_guess)
-            predicted_ts = structure_average( [p1, p2] )
-            predicted_ener = (e1+e2)/2
-        return predicted_ts, predicted_ener
-
-    # Predict
+    # Predict driver
     def make_prediction(self, skip_output_write=True):
         print("Start TS prediction...")
         all_outputs = {}
         for typ, data in self.data_splits.items():
-            print('Work on data: ', typ)
+            print('\nWork on data: ', typ)
             output_log = self.output_db_header + typ + '.log'
-            output_traj = [ [],[],[],[] ] # Save ts-true and ts-pred to files
+            output_traj = [ [],[],[],[] ] # R, ts-true, ts-pred, P
+            output_ener = [ [],[],[],[] ] # Energy for these
             
             total_mae, total_rmse, total_dmae = [],[],[]
-            for n, f in tqdm(enumerate(data), total=len(data), desc="Processing items"):
-                # Get predicted TS
-                input_traj = read(str(f), index=":")
-                if self.data_mode == 0:
-                    reac, ts_true, prod = read(str(f), index=":")                     
-                elif self.data_mode == 10:
-                    ts_true = None
-                    reac, prod = read(str(f), index=":")
-                elif self.data_mode == 11:
-                    ts_true = None
-                    reac, prod = f[0],f[1]
+            energy_difference = []
+            
+            for n, f in tqdm(enumerate(data), total=len(data), desc="Progress: "):
+                data_item = self.read_a_single_data_item(f)
 
                 if self.current_model_pts is None: # A single model
-                    ts_pred = self.predict_ts(reac, prod, ts_true) 
+                    ts_pred, ener_pred, active = self.predict_ts( data_item ) 
                 else: # Many models: average of predictions
-                    ts_preds = []
+                    ts_preds, ener_preds = [],[]
                     for m in self.models:
                         self.model = m
-                        ts_pred  = self.predict_ts(reac, prod, ts_true) 
+                        ts_pred, ener_pred, active = self.predict_ts( data_item ) 
                         ts_preds.append(ts_pred)
+                        ener_preds.append(ener_pred)
                     ts_pred = structure_average(ts_preds)
-                ts_pred.wrap()
-
-                # Output analysis
-                if self.data_mode == 0:        
-                    ts_true.wrap()
-
-                    pos_diff, _ = structure_difference(ts_pred, ts_true)
-                    error_mae  = np.mean( np.abs(pos_diff) ) 
-                    error_rmse = np.sqrt( np.mean( (pos_diff)**2 ) ) 
-                    total_mae.append( error_mae )
-                    total_rmse.append( error_rmse )
-                    #print( f'Prediction MAE and RMSE: {error_mae:.3f}  {error_rmse:.3f} for system {n}' )
-
-                    # D-MAE
-                    dists_ts = ts_pred.get_all_distances(mic=True)
-                    dists_ts_ref = ts_true.get_all_distances(mic=True)
-                    error_dmae = np.mean( np.abs(dists_ts - dists_ts_ref) )
-                    total_dmae.append( error_dmae )
-
-                    #   record structures
-
-                    output_traj[0].append(ts_pred)
-                    output_traj[1].append(ts_true)
+                    ener_pred = None #np.mean( ener_preds )
                     
-                elif self.data_mode in [10,11]:
-                    output_traj[0].append(reac)
-                    output_traj[1].append(ts_pred)
-                    output_traj[2].append(prod)
+                reac, prod, ts_true, ts_guess, ener_reac, ener_prod, ener_ts_true, _ = data_item
+                
+                # If we want to check only the active atoms
+                ts_true = ts_true[active]
+                ts_pred = ts_pred[active]
+                
+                # --- Output analysis --- #
+                # Valid output is energy
+                if ener_pred is not None:
+                    if self.data_mode == 0:
+                        energy_difference.append( ener_pred-ener_ts_true )
+                        # Record energy
+                        output_ener[0].append(ener_reac)
+                        output_ener[1].append(ener_ts_true)
+                        output_ener[2].append(ener_pred)
+                        output_ener[3].append(ener_prod)
+                    elif self.data_mode in [10,11]:
+                        output_ener[0].append(ener_reac)
+                        output_ener[1].append(ener_pred)
+                        output_ener[2].append(ener_prod)
+                        
+                # Valid output is geometry
+                if ts_pred is not None:
+                    ts_pred.wrap()
+                    if self.data_mode == 0:        
+                        ts_true.wrap()
+                        # MAE or RMSE
+                        pos_diff, _ = structure_difference(ts_pred, ts_true)
+                        error_mae  = np.mean( np.abs(pos_diff) ) 
+                        error_rmse = np.sqrt( np.mean( (pos_diff)**2 ) ) 
+                        total_mae.append( error_mae )
+                        total_rmse.append( error_rmse )
+                        # D-MAE
+                        dists_ts = ts_pred.get_all_distances(mic=True)
+                        dists_ts_ref = ts_true.get_all_distances(mic=True)
+                        error_dmae = np.mean( np.abs(dists_ts - dists_ts_ref) )
+                        total_dmae.append( error_dmae )
+                        # Record structures
+                        output_traj[0].append(reac)
+                        output_traj[1].append(ts_true)
+                        output_traj[2].append(ts_pred)
+                        output_traj[3].append(prod)
+                    elif self.data_mode in [10,11]:
+                        output_traj[0].append(reac)
+                        output_traj[1].append(ts_pred)
+                        output_traj[2].append(prod)
                     
-            # Write output
+            # Write output for this typ
             if self.data_mode == 0:
                 print(f"=== Summary of {typ} ===")
-                # Comput: Standard Error of the Mean (SEM)
-                mae_avg  = np.mean(total_mae)
-                rmse_avg = np.mean(total_rmse)
-                dmae_avg = np.mean(total_dmae)
-
-                mae_std_dev  = np.std(total_mae, ddof=1) 
-                rmse_std_dev = np.std(total_rmse, ddof=1)
-                dmae_std_dev = np.std(total_dmae, ddof=1)
                 
-                mae_sem  =  mae_std_dev / np.sqrt(len(total_mae))
-                rmse_sem = rmse_std_dev / np.sqrt(len(total_rmse))
-                dmae_sem = dmae_std_dev / np.sqrt(len(total_dmae))
-
-                print( f'Average:  MAE =  {mae_avg:.3f} +/- {mae_sem:.3f}' )
-                print( f'Average: RMSE = {rmse_avg:.3f} +/- {rmse_sem:.3f}' )
-                print( f'Average: DMAE = {dmae_avg:.3f} +/- {dmae_sem:.3f}' )
-                self.log_file.append( f'Average:  MAE =  {mae_avg:.3f} +/- {mae_sem:.3f} \n' )
-                self.log_file.append( f'Average: RMSE = {rmse_avg:.3f} +/- {rmse_sem:.3f} \n' )
-                self.log_file.append( f'Average: DMAE = {dmae_avg:.3f} +/- {dmae_sem:.3f} \n' )
+                # Geometry term is valid
+                if len(total_mae)>0: 
+                    # Comput: Standard Error of the Mean (SEM)
+                    mae_avg  = np.mean(total_mae)
+                    rmse_avg = np.mean(total_rmse)
+                    dmae_avg = np.mean(total_dmae)
+                    mae_std_dev  = np.std(total_mae, ddof=1) 
+                    rmse_std_dev = np.std(total_rmse, ddof=1)
+                    dmae_std_dev = np.std(total_dmae, ddof=1)
+                    mae_sem  =  mae_std_dev / np.sqrt(len(total_mae))
+                    rmse_sem = rmse_std_dev / np.sqrt(len(total_rmse))
+                    dmae_sem = dmae_std_dev / np.sqrt(len(total_dmae))
+                    print( f'Average:  MAE =  {mae_avg:.3f} +/- {mae_sem:.3f}' )
+                    print( f'Average: RMSE = {rmse_avg:.3f} +/- {rmse_sem:.3f}' )
+                    print( f'Average: DMAE = {dmae_avg:.3f} +/- {dmae_sem:.3f}' )
+                    self.log_file.append( f'Average:  MAE =  {mae_avg:.3f} +/- {mae_sem:.3f} \n' )
+                    self.log_file.append( f'Average: RMSE = {rmse_avg:.3f} +/- {rmse_sem:.3f} \n' )
+                    self.log_file.append( f'Average: DMAE = {dmae_avg:.3f} +/- {dmae_sem:.3f} \n' )
                 
-                if not skip_output_write:
-                    write( self.output_db_header+typ+'_ts-pred.xyz',  output_traj[0])
-                    write( self.output_db_header+typ+'_ts-true.xyz',  output_traj[1])
-                    with open(output_log, 'w') as f1:
-                        for n in range( len(data) ):
-                            line = f"{n},{total_mae[n]},{total_rmse[n]},{total_dmae[n]}"+"\n"
-                            f1.write( line )
+                    if not skip_output_write:
+                        print( "Writing output" )
+                        with open(output_log, 'w') as f1:
+                            for n in range( len(data) ):
+                                line = f"{n},{total_mae[n]},{total_rmse[n]},{total_dmae[n]}"+"\n"
+                                f1.write( line )
+                        output_path = 'TSguess_dataset'
+                        os.makedirs( output_path, exist_ok=True )
+                        for n in range( len(output_traj[0]) ):
+                            traj = [ output_traj[i][n] for i in range(4) ] 
+                            output_name = os.path.join(  output_path,  self.output_db_header +typ +str(n) +'.xyz'  )
+                            write( output_name, traj )
+                        
+                # Energy term is valid
+                if len(energy_difference) >0:                   
+                    mae  = np.mean( np.abs(energy_difference) ) 
+                    rmse = np.sqrt( np.mean( np.array(energy_difference)**2 ) ) 
+                    print(f'Energy performance: {mae:.3f} {rmse:.3f}' )
+                    if not skip_output_write:
+                        print( "Writing output" )
+                        with open(output_log, 'w') as f1:
+                            for n in range( len(data) ):
+                                line = f"{n},{energy_difference[n]}"+"\n"
+                                f1.write( line )
+                    
             elif self.data_mode in [10,11]:
                 print("Prediction completed")
                 if not skip_output_write:
