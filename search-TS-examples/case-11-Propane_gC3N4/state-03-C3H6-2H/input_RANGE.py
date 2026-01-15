@@ -29,7 +29,7 @@ print("Step 0: Preparation and user input")
 os.environ['KMP_DUPLICATE_LIB_OK'] = 'True'
 
 # Provide user input
-xyz_path = '../'
+xyz_path = '../xyz_structures/'
 comp1 = os.path.join(xyz_path, 'mace-opted-box32singlelayer-C3N4-surf-Pt4.xyz' )
 comp2 = os.path.join(xyz_path, 'C3H6.xyz')
 comp3 = os.path.join(xyz_path, 'H.xyz')
