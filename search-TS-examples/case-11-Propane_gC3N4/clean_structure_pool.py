@@ -7,11 +7,12 @@ Created on Wed Jun  4 09:09:47 2025
 
 
 from RANGE_go.cluster_model import cluster_model
-from RANGE_go.utility import structure_difference
+#from RANGE_go.utility import structure_difference
 
 import numpy as np
 #import matplotlib.pyplot as plt
 import os, argparse
+from tqdm import tqdm
 
 from ase.io import read, write
 from ase.db import connect
@@ -20,6 +21,67 @@ from ase import neighborlist as ngbls
 
 os.environ['KMP_DUPLICATE_LIB_OK'] = 'True'
 
+"""
+------------------------------------------------------------
+| Specific clean setting  |
+------------------------------------------------------------
+"""
+parser = argparse.ArgumentParser()
+#parser.add_argument('--input', type=str, default='input_RANGE.py', help='RANGE input')
+parser.add_argument('--group', type=int, nargs="+", default='-1', help='apply grouping analysis. Input one or more integer indice.')
+parser.add_argument('--align', type=int, nargs="+", default='0', help='Atom ID to align structure for gas phase modeling')
+parser.add_argument('--shift', type=float, nargs="+", default='0', help='Translate dX dY dZ of structure for surface modeling')
+args = parser.parse_args()
+#print( args )
+
+# Here is case-dependent conditions to check structure. Modified based on RANGE_go.utility.check_structure
+check_atom_symbols = [ ['C','N'], ['C','O','H'], [] ]  # Use empty list for no-check
+
+"""
+------------------------------------------------------------
+| Cluster information should agree with generation setting  |
+------------------------------------------------------------
+"""
+xyz_path = '../'
+comp1 = os.path.join(xyz_path, 'mace-opted-box32singlelayer-C3N4-surf-Pt4.xyz' )
+
+comp2 = os.path.join(xyz_path, 'C3H8-propane.xyz')
+input_molecules = [ comp1, comp2 ]
+input_num_of_molecules = [1,1]
+
+#comp2 = os.path.join(xyz_path, 'C3H7.xyz')
+#comp3 = os.path.join(xyz_path, 'H.xyz')
+#input_molecules = [ comp1, comp2, comp3 ]
+#input_num_of_molecules = [1,1,1]
+
+#comp2 = os.path.join(xyz_path, 'C3H6.xyz')
+#comp3 = os.path.join(xyz_path, 'H.xyz')
+#input_molecules = [ comp1, comp2, comp3 ]
+#input_num_of_molecules = [1,1,2]
+
+#comp2 = os.path.join(xyz_path, 'C3H6.xyz')
+#comp3 = os.path.join(xyz_path, 'H2.xyz')
+#input_molecules = [ comp1, comp2, comp3 ]
+#input_num_of_molecules = [1,1,1]
+
+# We just need the cluster class to use its functions/vars for the cluster components, so here we just make a fake cluster
+input_constraint_type = [ 'at_position' for n in input_molecules ]
+input_constraint_value = [ () for n in input_molecules ]
+cluster = cluster_model(input_molecules, input_num_of_molecules, input_constraint_type, input_constraint_value,
+                        pbc_box=(21.404922 , 24.706836 , 30.27529),
+                        )
+cluster_template, cluster_boundary, cluster_conversion_rule = cluster.generate_bounds()
+
+# For Pt cleaning
+pt_cluster = cluster_template[0]
+pt_cluster = pt_cluster[[ at.index for at in pt_cluster if at.symbol=='Pt' ]]
+pt_cluster = pt_cluster.get_all_distances(mic=False)
+
+"""
+------------------------------------------------------------
+| Helper functions  |
+------------------------------------------------------------
+"""
 def alignment(mol, args_input):
     if args_input==0: # No change
         pass
@@ -61,68 +123,18 @@ def alignment(mol, args_input):
         raise ValueError('Keyword align has a wrong input')
     return mol
 
-def read_RANGE_input(inp):
-    with open( inp, 'r' ) as f1:
-        lines = f1.readlines()
-    lines1 = [ l for l in lines if "input_molecules" in l ]
-    lines2 = [ l for l in lines if "input_num_of_molecules" in l ]
-    print( lines1, lines2 )
-    exit()
-
-
-parser = argparse.ArgumentParser()
-parser.add_argument('--input', type=str, default='input_RANGE.py', help='RANGE input')
-parser.add_argument('--group', type=int, nargs="+", default='-1', help='apply grouping analysis')
-parser.add_argument('--align', type=int, nargs="+", default='0', help='Atom ID to align structure for gas phase modeling')
-parser.add_argument('--shift', type=float, nargs="+", default='0', help='Translate dX dY dZ of structure for surface modeling')
-args = parser.parse_args()
-#print( args )
-
-
-"""
-------------------------------------------------------------
-| Cluster information should agree with generation setting  |
-------------------------------------------------------------
-"""
-xyz_path = '../'
-
-comp1 = os.path.join(xyz_path, 'mace-opted-box32singlelayer-C3N4-surf-Pt4.xyz' )
-
-#comp2 = os.path.join(xyz_path, 'C3H8-propane.xyz')
-#input_molecules = [ comp1, comp2 ]
-#input_num_of_molecules = [1,1]
-
-#comp2 = os.path.join(xyz_path, 'C3H7.xyz')
-#comp3 = os.path.join(xyz_path, 'H.xyz')
-#input_molecules = [ comp1, comp2, comp3 ]
-#input_num_of_molecules = [1,1,1]
-
-#comp2 = os.path.join(xyz_path, 'C3H6.xyz')
-#comp3 = os.path.join(xyz_path, 'H.xyz')
-#input_molecules = [ comp1, comp2, comp3 ]
-#input_num_of_molecules = [1,1,2]
-
-comp2 = os.path.join(xyz_path, 'C3H6.xyz')
-comp3 = os.path.join(xyz_path, 'H2.xyz')
-input_molecules = [ comp1, comp2, comp3 ]
-input_num_of_molecules = [1,1,1]
-
-# We just need the cluster class to use its functions/vars for the cluster components, so here we just make a fake cluster
-input_constraint_type = [ 'at_position' for n in input_molecules ]
-input_constraint_value = [ () for n in input_molecules ]
-cluster = cluster_model(input_molecules, input_num_of_molecules, input_constraint_type, input_constraint_value,
-                        pbc_box=(21.404922 , 24.706836 , 30.27529),
-                        )
-cluster_template, cluster_boundary, cluster_conversion_rule = cluster.generate_bounds()
+#def read_RANGE_input(inp):
+#    with open( inp, 'r' ) as f1:
+#        lines = f1.readlines()
+#    lines1 = [ l for l in lines if "input_molecules" in l ]
+#    lines2 = [ l for l in lines if "input_num_of_molecules" in l ]
+#    print( lines1, lines2 )
 
 """
 -----------------------------------------------------------------
-| Assign which atoms should be considered in connectivity check  |
+| Perform connectivity check  |
 -----------------------------------------------------------------
 """
-# Here is case-dependent conditions to check structure. Modified based on RANGE_go.utility.check_structure
-check_atom_symbols = [ ['C','N'],['C','O','H'],['H','O'] ]  # Use empty list for no-check
-
 out = []
 for c,n in zip(check_atom_symbols,input_num_of_molecules):
      out += [c]*n
@@ -132,19 +144,18 @@ db_path = 'structure_pool.db'
 sorted_clean_traj = [] #'structure_pool_sorted_clean.xyz'
 ener, name = [],[]
 
-print( "Start analysis loop" )
+print( "Start cleaning..." )
 db = connect(db_path)
-for nr, row in enumerate(db.select()):
-    if nr%500==0:
-        print( nr )
+
+for nr, row in tqdm(enumerate(db.select()), total=len(db), desc="Analyzing: "):
     atoms = row.toatoms() 
     e = row.data.output_energy
-
+    # Check the energy of the structure
     if e<1e3:
         check_pass = True
     else:
         check_pass = False
-
+    # Check the neighbor connectivity changes
     if check_pass:
         index_head, index_tail = -1,-1
         for n, molecule in enumerate(cluster.templates):
@@ -166,30 +177,34 @@ for nr, row in enumerate(db.select()):
                 connect     = connect[ np.ix_(check_atoms_index, check_atoms_index) ] # these rows and cols
             
                 #if np.array_equal(connect, connect_ref):
-                if np.sum(np.abs(connect-connect_ref))!=0:
+                if np.sum(np.abs(connect-connect_ref))!=0:  # if change in connectivity
                     check_pass = False
                     break
                 
     #  Perform geometry re-orientation before analysis, if needed
+    """
+    ---------------------------------
+    | Other customized conditions?  |
+    ---------------------------------
+    """
     if check_pass:
         atoms = alignment(atoms, args.align) 
-    
-        """
-        ---------------------------------
-        | Other customized conditions?  |
-        ---------------------------------
+        
+        pt = atoms[[ at.index for at in atoms if at.symbol=='Pt' ]]
+        pt = pt.get_all_distances(mic=False)
+        dmae = np.amax(np.abs( pt - pt_cluster ))
+        if dmae>0.3:
+            check_pass = False
+        
         """
         pos = atoms.get_positions()
+        L = atoms.cell.lengths()[2]
         n = [ at.index for at in atoms if at.symbol=='N' ]
         h = [ at.index for at in atoms if at.symbol=='H' ]
         pos_n = np.mean(pos[n], axis=0)[2]
         pos_h = np.mean(pos[h], axis=0)[2]
-        #pos_cu_max = np.amax( pos[cu][:,2] )
-        #pos_cu_min = np.amin( pos[cu][:,2] )
-        if pos_n > pos_h :
-            check_pass = False
-        """
-        --------------------------------
+        pos_diff = pos_h - pos_n
+        pos_diff = L * round(pos_diff / L)
         """
 
     if check_pass:
@@ -249,7 +264,6 @@ if args.group[0]>=0:
 | FInal write |
 ---------------
 """
-print( "Write output" )
 output_traj, output_ener, output_name = [],[],[]
 write_seprate_lines = 1e9
 with open('energy_summary_sorted_clean.log','w') as f1:
@@ -270,6 +284,5 @@ with open('energy_summary_sorted_clean.log','w') as f1:
         #output_ener.append( ener[i] )
         #output_name.append( name[i] )
 
-# Write cleaned traj
+print( "Write output... Total frames:", len(output_traj) )
 write( 'structure_pool_sorted_clean.xyz', output_traj )
-

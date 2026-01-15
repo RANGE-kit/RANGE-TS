@@ -50,12 +50,7 @@ cluster = cluster_model(input_molecules, input_num_of_molecules,
 cluster_template, cluster_boundary, cluster_conversion_rule = cluster.generate_bounds()
 
 # Constraint
-cluster_atoms = Atoms()
-for at in cluster_template:
-    cluster_atoms += at
-#ase_constraint = FixedPlane( [at.index for at in cluster_atoms if at.position[2]<2 ],  direction=[0, 0, 1] )
-#ase_constraint = FixAtoms(indices=[at.index for at in cluster_atoms if at.position[2]<7 ])
-ase_constraint = FixAtoms( indices=[at.index for at in cluster_atoms if at.symbol == 'N'] )
+ase_constraint = FixAtoms( indices=[at.index for at in cluster.system_atoms if at.symbol == 'N'] )
 
 print( "Step 2: Setting calculator" )
 # Set the way to compute energy
@@ -66,7 +61,7 @@ geo_opt_parameter = dict(fmax=0.05, steps=300)#, ase_constraint=ase_constraint)
 # for ASE
 #ase_calculator = XTB(method="GFN2-xTB") 
 model_path = '/global/homes/z/zdf/software/mace-mpa-0-medium.model'
-ase_calculator = mace_mp(model=model_path, dispersion=False, default_dtype="float64", device='cuda')
+ase_calculator = mace_mp(model=model_path, dispersion=True, default_dtype="float64", device='cuda')
 
 #geo_opt_parameter = dict(fmax=0.02, steps=500)
 computation = energy_computation(templates = cluster_template, 
@@ -105,7 +100,7 @@ optimization = GA_ABC(computation.obj_func_compute_energy, cluster_boundary,
                       ga_interval=1, ga_parents=10, mutate_rate=0.5, mutat_sigma=0.05,
                       output_directory = output_folder_name,
                       # Restart option
-                      restart_from_pool = 'structure_pool.db',
+                      #restart_from_pool = 'structure_pool.db',
                       )
 optimization.run(print_interval=1, if_return_results=False)
 

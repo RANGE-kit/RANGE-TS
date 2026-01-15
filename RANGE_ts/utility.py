@@ -90,23 +90,22 @@ def select_atoms(atoms, ener, name, num):
     return atoms_selected, ener_selected, name_selected 
 
 
-def read_atoms_from_db( db_path, num ):
-    db = connect(db_path)
-    ener, name, atoms = [],[],[]
-    for row in db.select():
-        atoms.append( row.toatoms() )
-        #vec.append( row.data.input_vector )
-        ener.append( row.data.output_energy )
-        name.append( row.data.compute_name )
-    atoms, ener, name = select_atoms( atoms, ener, name, num)
-    return  atoms, ener, name
-
-def read_atoms_from_xyz( xyz_path, num ):
-    print( 'Reading from: ', xyz_path )
-    traj = read( xyz_path, index=":")
-    ener = np.array([atoms.get_potential_energy() for atoms in traj ])
-    name = [ str(n) for n in range(len(ener)) ]
-    if isinstance(num, int): # num of structures
+def read_trajectory( traj_path, num ):
+    print( 'Reading from: ', traj_path )
+    if '.xyz'==traj_path[-4:]:
+        traj = read( traj_path, index=":")
+        ener = np.array([atoms.get_potential_energy() for atoms in traj ])
+        name = [ str(n) for n in range(len(ener)) ]
+    elif '.db'==traj_path[-3:]:
+        db = connect(traj_path)
+        ener, name, traj = [],[],[]    
+        for row in db.select():
+            traj.append( row.toatoms() )
+            ener.append( row.data.output_energy )
+            name.append( row.data.compute_name )
+        ener = np.array(ener)
+            
+    if isinstance(num, int): # select X num of structures
         traj1, ener1, name1 = select_atoms( traj, ener, name, num)
     elif isinstance(num, float): # The relative energy upper limit
         mask = ener < np.amin(ener) + num
@@ -119,7 +118,7 @@ def read_atoms_from_xyz( xyz_path, num ):
     return traj1, ener1, name1
 
 
-def validate_rp_pair(reac, prod, cutoff_disp, ener_r=None, ener_p=None, ener_cut=5):
+def validate_rp_pair(reac, prod, cutoff_disp, ener_r, ener_p, ener_cut, equalAtoms):
     # Check if one reac and one prod can make a good pair. 
     valid = True
     
@@ -128,11 +127,10 @@ def validate_rp_pair(reac, prod, cutoff_disp, ener_r=None, ener_p=None, ener_cut
         ener_diff = abs(ener_r - ener_p)
         if ener_diff > ener_cut:
             valid = False
-            
     # check displacement from r to p
     if valid:
         disp_mic, disp_length = structure_difference(reac, prod) 
-        index_sorted = np.argsort(disp_length)
+        index_sorted = np.argsort(disp_length) # displace from low to high
         # The biggest 3 disp
         disp_max3 = disp_length[ index_sorted[-3:] ] 
         if np.mean(disp_max3) > cutoff_disp:
@@ -140,7 +138,7 @@ def validate_rp_pair(reac, prod, cutoff_disp, ener_r=None, ener_p=None, ener_cut
             
     return valid
 
-def mix_rp(reac, prod, cutoff_disp=3, ener_r=None, ener_p=None, ener_cut=5):
+def mix_rp(reac, prod, cutoff_disp=3, ener_r=None, ener_p=None, ener_cut=5, equalAtoms=[]):
     traj = []
     for i, r in enumerate(reac):
         for j, p in enumerate(prod):
@@ -149,7 +147,7 @@ def mix_rp(reac, prod, cutoff_disp=3, ener_r=None, ener_p=None, ener_cut=5):
             else:
                 e_r, e_p = None, None
                 
-            if validate_rp_pair(r,p, cutoff_disp, e_r, e_p):
+            if validate_rp_pair(r,p, cutoff_disp, e_r, e_p, ener_cut, equalAtoms):
                 traj.append( [r,p] )
     print(f"Reactant/product pairs are prepared... Input length {len(reac)} {len(prod)}. Output pair length {len(traj)}")
     return traj
