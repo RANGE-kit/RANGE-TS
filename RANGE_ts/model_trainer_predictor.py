@@ -232,6 +232,7 @@ class GNNpredictor:
         self.model = nn_GNN(**ckpt["hp"]).to(self.device)
         self.model.load_state_dict( ckpt["model_state"] )
         self.model.eval()
+        self.model = self.model.float()
 
         print('Model information: ')
         
@@ -315,7 +316,7 @@ class GNNpredictor:
         energies = []
         for atoms in data_item:
             try:
-                e = atoms.get_potential_energy()
+                e = float(atoms.get_potential_energy())
             except:
                 e = None 
             energies.append( e )
@@ -346,6 +347,7 @@ class GNNpredictor:
         n_real = int(data.mask.sum())     # remove padding → (n_real, 3)
         # The forward pass of ML
         with torch.no_grad():
+            #print( data )
             d = data.to(self.device)
             pred_coord_dense, _ , pred_ener = self.model(d)       # (1, feature_size, 3)
             if pred_coord_dense is not None:
@@ -395,7 +397,7 @@ class GNNpredictor:
                 #print( "\n==== >>>>\n", n,f)
                 #write(f'tmp_{n}.xyz', f)
                 data_item = self.read_a_single_data_item(f)
-
+                
                 if self.current_model_pts is None: # A single model
                     ts_pred, ener_pred, active = self.predict_ts( data_item ) 
                 else: # Many models: average of predictions

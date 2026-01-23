@@ -105,7 +105,7 @@ def read_trajectory( traj_path, num ):
             traj.append( row.toatoms() )
             ener.append( row.data.output_energy )
             name.append( row.data.compute_name )
-        ener = np.array(ener)
+        ener = np.asarray(ener)
             
     if isinstance(num, int): # select X num of structures
         traj1, ener1, name1 = select_atoms( traj, ener, name, num)
@@ -118,17 +118,18 @@ def read_trajectory( traj_path, num ):
                 ener1.append( ener[n] )
                 name1.append( name[n] )
     print( 'Finish reading: ', traj_path , f' and get {len(traj1)} frames')
+    ener1 = np.asarray(ener1)
     return traj1, ener1, name1
 
 
 def validate_rp_pair(reac, prod, cutoff_disp, ener_diff, ener_cut, equalAtoms):
     # Check if one reac and one prod can make a good pair. 
     #valid = True
-
+    
     # R and P should not have too big E difference
     if ener_diff > ener_cut:
         return False
-            
+
     # check displacement from r to p
     disp_mic, disp_length = structure_difference(reac, prod) 
     index_sorted = np.argsort(disp_length) # displace from low to high
@@ -137,6 +138,8 @@ def validate_rp_pair(reac, prod, cutoff_disp, ener_diff, ener_cut, equalAtoms):
     # The biggest disp is small enough to consider reac and prod are almost the same
     if np.mean(disp_max3) > cutoff_disp or disp_max3[-1]<0.3:
         return False
+    
+    return True
             
 
 def mix_rp(reac, prod, cutoff_disp=3, ener_r=None, ener_p=None, ener_cut=5, equalAtoms=[]):
@@ -147,13 +150,13 @@ def mix_rp(reac, prod, cutoff_disp=3, ener_r=None, ener_p=None, ener_cut=5, equa
                 v = validate_rp_pair(r,p, cutoff_disp, abs(ener_p[j]-ener_r[i]) , ener_cut, equalAtoms)
             else:
                 v = validate_rp_pair(r,p, cutoff_disp, 0, ener_cut, equalAtoms)
-                
             if v:
                 traj.append( [r,p] )
     print(f"Reactant/product pairs are prepared... Input length {len(reac)} {len(prod)}. Output pair length {len(traj)}")
     if len(traj)==0:
         raise ValueError('No pair was found... Check input trajectories or pair settings')
     return traj
+
 
 def save_mix_rp( traj, input_path1, input_path2):
     r,p = [],[]
@@ -169,4 +172,10 @@ def save_mix_rp( traj, input_path1, input_path2):
     write( output_header+'_r.xyz', r)
     write( output_header+'_p.xyz', p)
     
-
+def read_mix_rp(input_part1, input_part2):
+    print("Reading from previously generated file...")
+    part1 = read(input_part1, index=":")
+    part2 = read(input_part2, index=":")
+    traj = [ [r,p] for r,p in zip(part1, part2) ]
+    print( 'Finish reading: ',input_part1, input_part2, f' and get {len(traj)} frames' ) 
+    return traj
