@@ -92,10 +92,9 @@ class Structure_feature:
         (1) The R and t to rotate structures, and translate 
         """
         # See what atoms moved
-        disp, disp_length = find_mic(prod.positions - react.positions, react.cell)   # displacement vector with MIC consideration. 
+        disp, disp_length = find_mic(prod.positions - react.positions, react.cell)   # displacement vector with MIC consideration.         
         #disp_length = np.linalg.norm(disp, axis=1)  # The displacement distance. 
         moved = disp_length > move_thr 
-
         # Find what atoms are considered (active)
         active = moved.copy() # True for active atoms
         for at in [react, prod]: # Consider both reac and prod

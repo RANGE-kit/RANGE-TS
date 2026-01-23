@@ -64,7 +64,7 @@ geo_opt_parameter = dict(fmax=0.05, steps=300, ase_constraint=ase_constraint)
 # for ASE
 #ase_calculator = XTB(method="GFN2-xTB") 
 model_path = '/global/homes/z/zdf/software/mace-mpa-0-medium.model'
-ase_calculator = mace_mp(model=model_path, dispersion=False, default_dtype="float64", device='cuda')
+ase_calculator = mace_mp(model=model_path, dispersion=True, default_dtype="float64", device='cuda')
 
 #geo_opt_parameter = dict(fmax=0.02, steps=500)
 computation = energy_computation(templates = cluster_template, 

@@ -5,18 +5,20 @@ from ase.io import read, write
 
 from ase.constraints import FixedPlane, FixAtoms
 
+import torch
+import gc
 
 os.environ['KMP_DUPLICATE_LIB_OK'] = 'True'
 
 # Provide user input
-data_file = 'data-in.xyz'
+data_file = 'xyz_structures/mace-opted-BaTiO3.xyz'
 traj = read( data_file , index=":" )
-output_name = "data-out.xyz"
-#atoms = read( sys.argv[1] )
+output_name = "xyz_structures/another-mace-opted-BaTiO3.xyz"
+#traj = read( sys.argv[1] , ":")
 #atoms = atoms[[at.index for at in atoms if at.position[2]>11]]
 
 #atoms = read( 'C3N4.poscar' )
-#pbc_box=(20.26028, 20.26028, 32.13928)
+pbc_box=(20.26028, 20.26028, 32.13928)
 #pbc_box=(21.404922 , 24.706836 , 30.27529)
 #atoms.set_pbc( (True,True,True) )
 #atoms.set_cell( pbc_box )
@@ -24,24 +26,31 @@ output_name = "data-out.xyz"
 #write( 'out.xyz', atoms)
 #exit()
 
-c = FixAtoms(indices=[at.index for at in traj[0] if at.symbol == 'N'])
+c = FixAtoms(indices=[at.index for at in traj[0] if at.symbol in ['Ba','Ti'] ])
+#c = FixAtoms(indices=[at.index for at in traj[0] if at.symbol == 'N'])
 #c = FixedPlane( [at.index for at in atoms if at.position[2]<2 ],  direction=[0, 0, 1] )
 #atoms.set_constraint(c)
 
-model_path = '/global/homes/z/zdf/software/mace-mpa-0-medium.model'
+model_path = 'mace-mpa-0-medium.model' # '/global/homes/z/zdf/software/mace-mpa-0-medium.model'
 #ase_calculator = mace_mp(model=model_path, dispersion=True, default_dtype="float64", device='cpu')
 #atoms.calc = ase_calculator
 
 output_traj = []
 for n,atoms in enumerate(traj):
-    print( n )
+    print( '\n--->',n )
+    atoms.set_pbc( (True,True,True) )
+    atoms.set_cell( pbc_box )
     atoms.set_constraint(c)
-    ase_calculator = mace_mp(model=model_path, dispersion=True, default_dtype="float64", device='cpu')
+    ase_calculator = mace_mp(model=model_path, dispersion=True, default_dtype="float64", device='cuda')
     atoms.calc = ase_calculator
     dyn = BFGS(atoms)#, logfile=dyn_log )
-    dyn.run( fmax=0.05, steps=300 )
+    dyn.run( fmax=0.02, steps=300 )
     output_traj.append( atoms )
-#print( atoms.get_potential_energy() )
+    print( atoms.get_potential_energy() )
+    
+    #del dyn
+    #torch.cuda.empty_cache()
+    #gc.collect()
 
 write( output_name, output_traj )
 

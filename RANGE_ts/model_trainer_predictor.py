@@ -228,7 +228,7 @@ class GNNpredictor:
     def load_model(self, nn_GNN):
         print(f"Read ML model from {self.current_model_pt} ")
         #nn_GNN = mGNN
-        ckpt = torch.load(self.current_model_pt, map_location=self.device)
+        ckpt = torch.load(self.current_model_pt, map_location=self.device, weights_only=True)
         self.model = nn_GNN(**ckpt["hp"]).to(self.device)
         self.model.load_state_dict( ckpt["model_state"] )
         self.model.eval()
@@ -243,11 +243,9 @@ class GNNpredictor:
                 total_num_para += param.numel()
         print(f"Total num of parameters: {total_num_para}")
         self.log_file.append( f"Total num of parameters: {total_num_para} \n" )
-        
-        
-        state_dict = ckpt["model_state"]
-        n_params = sum(v.numel() for v in state_dict.values())
-        print(f"Total parameters (trainable + frozen): {n_params:,}")
+        #state_dict = ckpt["model_state"]
+        #n_params = sum(v.numel() for v in state_dict.values())
+        #print(f"Total parameters (trainable + frozen): {n_params:,}")
         
         # Also load the feature generation setting        
         self.feature_size = ckpt["feature_size"]
@@ -344,7 +342,7 @@ class GNNpredictor:
             prod, reac, ts_true, ts_guess, ener_prod, ener_reac, ener_ts_true, ener_ts_guess = data_item   
 
         # Data preparation to graph feature
-        data, active_R, active_P, active_TS_guess, active, center, R, t = self.struct_feat.generate_single_representation(  reac, prod, ts_guess, ener_reac, ener_prod, ener_ts_guess )            
+        data, active_R, active_P, active_TS_guess, active, center, R, t = self.struct_feat.generate_single_representation( reac, prod, ts_guess, ener_reac, ener_prod, ener_ts_guess )            
         n_real = int(data.mask.sum())     # remove padding → (n_real, 3)
         # The forward pass of ML
         with torch.no_grad():
@@ -394,6 +392,8 @@ class GNNpredictor:
             energy_difference = []
             
             for n, f in tqdm(enumerate(data), total=len(data), desc="Progress: "):
+                #print( "\n==== >>>>\n", n,f)
+                #write(f'tmp_{n}.xyz', f)
                 data_item = self.read_a_single_data_item(f)
 
                 if self.current_model_pts is None: # A single model
@@ -409,11 +409,8 @@ class GNNpredictor:
                     ener_pred = None #np.mean( ener_preds )
                     
                 reac, prod, ts_true, ts_guess, ener_reac, ener_prod, ener_ts_true, _ = data_item
-                
-                # If we want to check only the active atoms
-                ts_true = ts_true[active]
-                ts_pred = ts_pred[active]
-                
+                #print( ts_pred , "\n <<<<====\n")
+              
                 # --- Output analysis --- #
                 # Valid output is energy
                 if ener_pred is not None:
@@ -430,10 +427,13 @@ class GNNpredictor:
                         output_ener[2].append(ener_prod)
                         
                 # Valid output is geometry
-                if ts_pred is not None:
+                if ts_pred is not None:       
                     ts_pred.wrap()
-                    if self.data_mode == 0:        
-                        ts_true.wrap()
+                    if self.data_mode == 0:       
+                        ts_true.wrap()            
+                        # If we want to check only the active atoms
+                        ts_true = ts_true[active]
+                        ts_pred = ts_pred[active]
                         # MAE or RMSE
                         pos_diff, _ = structure_difference(ts_pred, ts_true)
                         error_mae  = np.mean( np.abs(pos_diff) ) 
@@ -511,7 +511,7 @@ class GNNpredictor:
                     write( self.output_db_header+typ+'_prod.xyz',  output_traj[2])
             
             # return output for analysis
-            all_outputs[typ] = output_traj[0]
+            all_outputs[typ] = output_traj
         return all_outputs
                     
     def save_log(self):

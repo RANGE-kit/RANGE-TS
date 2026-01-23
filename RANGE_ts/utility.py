@@ -14,6 +14,9 @@ from ase.db import connect
 from ase.io import read, write
 
 import os
+from pathlib import Path
+
+from tqdm import tqdm
 
 
 def determine_model_name(model_pt_header, ignore_existing=False):
@@ -27,7 +30,6 @@ def determine_model_name(model_pt_header, ignore_existing=False):
         ind = int(ind[:-3]) + 1 # xxx+1
         next_model = model_pt_header +'-gen'+ str(ind).rjust(3, '0') + '.pt'  
     return current_model , next_model
-
 
 def structure_difference(at1, at2, pbc=True):
     cell = at1.get_cell()
@@ -115,41 +117,56 @@ def read_trajectory( traj_path, num ):
                 traj1.append( traj[n] )
                 ener1.append( ener[n] )
                 name1.append( name[n] )
+    print( 'Finish reading: ', traj_path , f' and get {len(traj1)} frames')
     return traj1, ener1, name1
 
 
-def validate_rp_pair(reac, prod, cutoff_disp, ener_r, ener_p, ener_cut, equalAtoms):
+def validate_rp_pair(reac, prod, cutoff_disp, ener_diff, ener_cut, equalAtoms):
     # Check if one reac and one prod can make a good pair. 
-    valid = True
-    
+    #valid = True
+
     # R and P should not have too big E difference
-    if ener_r is not None and ener_p is not None:
-        ener_diff = abs(ener_r - ener_p)
-        if ener_diff > ener_cut:
-            valid = False
-    # check displacement from r to p
-    if valid:
-        disp_mic, disp_length = structure_difference(reac, prod) 
-        index_sorted = np.argsort(disp_length) # displace from low to high
-        # The biggest 3 disp
-        disp_max3 = disp_length[ index_sorted[-3:] ] 
-        if np.mean(disp_max3) > cutoff_disp:
-            valid = False
+    if ener_diff > ener_cut:
+        return False
             
-    return valid
+    # check displacement from r to p
+    disp_mic, disp_length = structure_difference(reac, prod) 
+    index_sorted = np.argsort(disp_length) # displace from low to high
+    # The biggest 3 disp
+    disp_max3 = disp_length[ index_sorted[-3:] ] 
+    # The biggest disp is small enough to consider reac and prod are almost the same
+    if np.mean(disp_max3) > cutoff_disp or disp_max3[-1]<0.3:
+        return False
+            
 
 def mix_rp(reac, prod, cutoff_disp=3, ener_r=None, ener_p=None, ener_cut=5, equalAtoms=[]):
     traj = []
-    for i, r in enumerate(reac):
+    for i, r in tqdm(enumerate(reac), total=len(reac), desc="Pairing: "):
         for j, p in enumerate(prod):
             if ener_r is not None and ener_p is not None:
-                e_r, e_p = ener_r[i], ener_p[j]
+                v = validate_rp_pair(r,p, cutoff_disp, abs(ener_p[j]-ener_r[i]) , ener_cut, equalAtoms)
             else:
-                e_r, e_p = None, None
+                v = validate_rp_pair(r,p, cutoff_disp, 0, ener_cut, equalAtoms)
                 
-            if validate_rp_pair(r,p, cutoff_disp, e_r, e_p, ener_cut, equalAtoms):
+            if v:
                 traj.append( [r,p] )
     print(f"Reactant/product pairs are prepared... Input length {len(reac)} {len(prod)}. Output pair length {len(traj)}")
+    if len(traj)==0:
+        raise ValueError('No pair was found... Check input trajectories or pair settings')
     return traj
 
+def save_mix_rp( traj, input_path1, input_path2):
+    r,p = [],[]
+    for pair in traj:
+        r.append( pair[0] )
+        p.append( pair[1] )
+    input_path1 = os.path.basename(input_path1)
+    input_path2 = os.path.basename(input_path2)
+    stem1 = Path(input_path1).stem
+    stem2 = Path(input_path2).stem
+    
+    output_header = f"pair-{stem1}-{stem2}"
+    write( output_header+'_r.xyz', r)
+    write( output_header+'_p.xyz', p)
+    
 
