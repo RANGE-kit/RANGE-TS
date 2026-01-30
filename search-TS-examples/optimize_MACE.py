@@ -11,14 +11,14 @@ import gc
 os.environ['KMP_DUPLICATE_LIB_OK'] = 'True'
 
 # Provide user input
-data_file = 'xyz_structures/mace-opted-BaTiO3.xyz'
+data_file = 'xyz_structures/C3H7.xyz'
 traj = read( data_file , index=":" )
-output_name = "xyz_structures/another-mace-opted-BaTiO3.xyz"
+output_name = "xyz_structures/C3H7.xyz"
 #traj = read( sys.argv[1] , ":")
 #atoms = atoms[[at.index for at in atoms if at.position[2]>11]]
 
 #atoms = read( 'C3N4.poscar' )
-pbc_box=(20.26028, 20.26028, 32.13928)
+#pbc_box=(20.26028, 20.26028, 32.13928)
 #pbc_box=(21.404922 , 24.706836 , 30.27529)
 #atoms.set_pbc( (True,True,True) )
 #atoms.set_cell( pbc_box )
@@ -26,7 +26,7 @@ pbc_box=(20.26028, 20.26028, 32.13928)
 #write( 'out.xyz', atoms)
 #exit()
 
-c = FixAtoms(indices=[at.index for at in traj[0] if at.symbol in ['Ba','Ti'] ])
+#c = FixAtoms(indices=[at.index for at in traj[0] if at.symbol in ['Ba','Ti'] ])
 #c = FixAtoms(indices=[at.index for at in traj[0] if at.symbol == 'N'])
 #c = FixedPlane( [at.index for at in atoms if at.position[2]<2 ],  direction=[0, 0, 1] )
 #atoms.set_constraint(c)
@@ -38,9 +38,9 @@ model_path = 'mace-mpa-0-medium.model' # '/global/homes/z/zdf/software/mace-mpa-
 output_traj = []
 for n,atoms in enumerate(traj):
     print( '\n--->',n )
-    atoms.set_pbc( (True,True,True) )
-    atoms.set_cell( pbc_box )
-    atoms.set_constraint(c)
+    #atoms.set_pbc( (True,True,True) )
+    #atoms.set_cell( pbc_box )
+    #atoms.set_constraint(c)
     ase_calculator = mace_mp(model=model_path, dispersion=True, default_dtype="float64", device='cuda')
     atoms.calc = ase_calculator
     dyn = BFGS(atoms)#, logfile=dyn_log )
