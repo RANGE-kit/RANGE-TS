@@ -60,6 +60,46 @@ def structure_average( list_of_structures ):
     ref_struct.wrap()
     return ref_struct
 
+def alignment(mol, args_input):
+    if args_input==0: # No change
+        pass
+    elif len(args_input) in [3,4] :  
+    # 3 = two atom ID for X direction, then one for plane definition and Y direction
+    # 4 = two atom ID for X direction, then one for plane definition, and one for Z direction
+        x1_atom_id = args_input[0]
+        x2_atom_id = args_input[1]
+        x3_atom_id = args_input[2]
+
+        # Rotate X1-->X2 into positive X-axis
+        mol.rotate( mol.positions[x2_atom_id] - mol.positions[x1_atom_id] , (1,0,0), center=(0,0,0) )
+        # Move center atom to (0,0,0)
+        center = ( mol.positions[x1_atom_id] + mol.positions[x2_atom_id] )*0.5
+        mol.translate( -center ) 
+
+        # X1, X2, and X3 plane
+        pos = mol.get_positions()
+        u = pos[x1_atom_id] - pos[x3_atom_id]
+        v = pos[x2_atom_id] - pos[x3_atom_id]
+        surf_norm = np.cross(u, v)
+        surf_norm = surf_norm/np.linalg.norm(surf_norm)
+
+        if len(args_input) == 4:
+            z1_atom_id = args_input[3]
+            w = pos[z1_atom_id] - pos[x3_atom_id]
+            if np.dot( surf_norm, w ) <0:
+                surf_norm = -surf_norm
+
+        # rotate along X to make surf_norm -> +Z
+        _, ny, nz = surf_norm
+        theta = np.degrees( np.arctan2(ny, nz) )     # angle needed
+        mol.rotate( theta, 'x' )  # rotate along X
+
+        if len(args_input) == 3:
+            if mol.positions[x3_atom_id][2]<0:
+                mol.rotate( 180, 'x' )  # rotate along X
+    else:
+        raise ValueError('Keyword align has a wrong input')
+    return mol
 
 def select_atoms(atoms, ener, name, num):
     atoms_selected, ener_selected, name_selected = [],[],[]
@@ -117,9 +157,34 @@ def read_trajectory( traj_path, num ):
                 traj1.append( traj[n] )
                 ener1.append( ener[n] )
                 name1.append( name[n] )
-    print( 'Finish reading: ', traj_path , f' and get {len(traj1)} frames')
+    else:
+        traj1 = traj
+        ener1 = ener
+        name1 = name
+
+    print( f'Finish reading {traj_path} with {len(traj)} frames and get {len(traj1)} initial frames')
     ener1 = np.asarray(ener1)
     return traj1, ener1, name1
+
+
+def get_rep_structures(traj, Force_group_off=False):
+    if Force_group_off or "E_group" not in list(traj[0].info.keys()):
+        rep_indice = np.arange( len(traj) )
+    else:
+        rep_indice = []
+        used_E_and_XYZ = {}
+        for n, atoms in enumerate(traj):
+            E_group = atoms.info["E_group"]
+            XYZ_sim = atoms.info["XYZ_similarity"]
+            if E_group not in list(used_E_and_XYZ.keys()): # A new E group
+                used_E_and_XYZ[E_group] = [XYZ_sim]
+                rep_indice.append(n)
+            else: # An exsiting E group
+                diff = XYZ_sim - np.asarray(used_E_and_XYZ[E_group])
+                if np.all( np.abs(diff)>0.1 ): # Not close enough to all exsiting structures
+                    rep_indice.append(n)
+                    used_E_and_XYZ[E_group].append( XYZ_sim )
+    return rep_indice
 
 
 def validate_rp_pair(reac, prod, cutoff_disp, ener_diff, ener_cut, equalAtoms):
@@ -143,19 +208,25 @@ def validate_rp_pair(reac, prod, cutoff_disp, ener_diff, ener_cut, equalAtoms):
             
 
 def mix_rp(reac, prod, cutoff_disp=3, ener_r=None, ener_p=None, ener_cut=5, equalAtoms=[]):
-    traj = []
-    for i, r in tqdm(enumerate(reac), total=len(reac), desc="Pairing: "):
-        for j, p in enumerate(prod):
+    # Check if there is Energy group info in the input frames, and determine the pool of structures for pairing
+    reac_pool = get_rep_structures(reac)  # The index of the unique frames
+    prod_pool = get_rep_structures(prod)  
+    print(f"Got final input states with sizes: {len(reac_pool)} and {len(prod_pool)}")
+    
+    # Now start pairing with the new structure pool
+    traj_pairs = []
+    for i in tqdm(reac_pool, total=len(reac_pool), desc="Pairing: "):
+        for j in prod_pool:
             if ener_r is not None and ener_p is not None:
-                v = validate_rp_pair(r,p, cutoff_disp, abs(ener_p[j]-ener_r[i]) , ener_cut, equalAtoms)
+                v = validate_rp_pair(reac[i], prod[j], cutoff_disp, abs(ener_p[j]-ener_r[i]) , ener_cut, equalAtoms)
             else:
-                v = validate_rp_pair(r,p, cutoff_disp, 0, ener_cut, equalAtoms)
+                v = validate_rp_pair(reac[i], prod[j], cutoff_disp, 0, ener_cut, equalAtoms)
             if v:
-                traj.append( [r,p] )
-    print(f"Reactant/product pairs are prepared... Input length {len(reac)} {len(prod)}. Output pair length {len(traj)}")
-    if len(traj)==0:
+                traj_pairs.append( [ reac[i], prod[j] ] )
+    print(f"Reactant/product pairs are prepared... Input length {len(reac)} {len(prod)}. Output pair length {len(traj_pairs)}")
+    if len(traj_pairs)==0:
         raise ValueError('No pair was found... Check input trajectories or pair settings')
-    return traj
+    return traj_pairs
 
 
 def save_mix_rp( traj, input_path1, input_path2):

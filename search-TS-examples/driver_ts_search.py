@@ -27,9 +27,9 @@ parser.add_argument('--state1', type=str, help='state 1 trajectory path', defaul
 parser.add_argument('--state2', type=str, help='state 2 trajectory path', default='state2.db')
 #parser.add_argument('--equalAtoms', type=json.loads, help='A list of lists for equal atoms ID', default=[]) # e.g. [ [1,3], [7,8,9] ]
 
-args = parser.parse_args( )
-#model="C:/Users/d2j/OneDrive - Oak Ridge National Laboratory/Research_folder/Project_002_Glob_optimizer/Transition_search/RANGE-TS/model-training/next-master_model.pt"
-#args = parser.parse_args( ['--model', model, '--state1', 'case-11-Propane_gC3N4/valid-01.xyz', '--state2', 'case-11-Propane_gC3N4/valid-02.xyz' ] )
+#args = parser.parse_args( )
+model="C:/Users/d2j/OneDrive - Oak Ridge National Laboratory/Research_folder/Project_002_Glob_optimizer/Transition_search/RANGE-TS/model-training/next-master_model.pt"
+args = parser.parse_args( ['--model', model, '--state1', 'case-11-Propane_gC3N4/group-valid-01.xyz', '--state2', 'case-11-Propane_gC3N4/group-valid-02.xyz' ] )
 print( args )
 
 """ --- data loading from RANGE output (db or xyz) or any xyz trajectory. Select proper part of structures -------- """
