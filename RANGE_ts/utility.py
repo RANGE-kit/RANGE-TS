@@ -31,6 +31,13 @@ def determine_model_name(model_pt_header, ignore_existing=False):
         next_model = model_pt_header +'-gen'+ str(ind).rjust(3, '0') + '.pt'  
     return current_model , next_model
 
+def structure_check(atoms, atom_indices):
+    at = atoms[atom_indices]
+    dmat = at.get_all_distances(mic=True)
+    i, j = np.triu_indices(dmat.shape[0], k=1) # Upper triangle without diagonal
+    d = dmat[i,j]
+    return np.all(d>0.4)
+
 def structure_difference(at1, at2, pbc=True):
     cell = at1.get_cell()
     diff_raw = at1.positions - at2.positions

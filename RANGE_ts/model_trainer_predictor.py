@@ -6,7 +6,7 @@ Created on Mon Sep 22 09:57:00 2025
 """
 from RANGE_ts.data_feature_editor import Structure_feature
 from RANGE_ts.model_nn import train_epoch, validate, split_data
-from RANGE_ts.utility import determine_model_name, structure_average, structure_difference
+from RANGE_ts.utility import determine_model_name, structure_average, structure_difference, structure_check
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -453,9 +453,11 @@ class GNNpredictor:
                         output_traj[2].append(ts_pred)
                         output_traj[3].append(prod)
                     elif self.data_mode in [10,11]:
-                        output_traj[0].append(reac)
-                        output_traj[1].append(ts_pred)
-                        output_traj[2].append(prod)
+                        # Structure sanity check for overlapping atoms
+                        if structure_check(ts_pred, active):
+                            output_traj[0].append(reac)
+                            output_traj[1].append(ts_pred)
+                            output_traj[2].append(prod)
                     
             # Write output for this typ
             if self.data_mode == 0:
