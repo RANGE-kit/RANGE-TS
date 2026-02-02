@@ -135,9 +135,15 @@ def select_atoms(atoms, ener, name, num):
 def read_trajectory( traj_path, num ):
     print( 'Reading from: ', traj_path )
     if '.xyz'==traj_path[-4:]:
-        traj = read( traj_path, index=":")
-        ener = np.array([atoms.get_potential_energy() for atoms in traj ])
-        name = [ str(n) for n in range(len(ener)) ]
+        ener, name, traj = [],[],[]  
+        input_traj = read( traj_path, index=":")
+        for n, atoms in enumerate(input_traj):
+            try:
+                traj.append( atoms )
+                ener.append( atoms.get_potential_energy() )
+                name.append( 'xyz-frame-'+str(n) )
+            except:
+                print('Frame ',n, 'cannot be converted... Continue to next...')
     elif '.db'==traj_path[-3:]:
         db = connect(traj_path)
         ener, name, traj = [],[],[]    
