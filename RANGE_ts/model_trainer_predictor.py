@@ -280,7 +280,7 @@ class GNNpredictor:
             elif isinstance(data_file_list[0], list):  # input is a list of traj
                 self.data_mode = 11
             
-        self.output_db_header = f"output_{data_tag}_"
+        self.output_db_header = f"OUTPUT_{data_tag}_"
         if self.swap_rp==0:
             self.output_db_header += "RP_"
         elif self.swap_rp==1:
@@ -508,9 +508,9 @@ class GNNpredictor:
             elif self.data_mode in [10,11]:
                 print("Prediction completed")
                 if not skip_output_write:
-                    write( self.output_db_header+typ+'_reac.xyz',  output_traj[0])
-                    write( self.output_db_header+typ+'_ts-pred.xyz',  output_traj[1])
-                    write( self.output_db_header+typ+'_prod.xyz',  output_traj[2])
+                    write( self.output_db_header+typ+'_R.xyz',  output_traj[0])
+                    write( self.output_db_header+typ+'_TS.xyz',  output_traj[1])
+                    write( self.output_db_header+typ+'_P.xyz',  output_traj[2])
             
             # return output for analysis
             all_outputs[typ] = output_traj

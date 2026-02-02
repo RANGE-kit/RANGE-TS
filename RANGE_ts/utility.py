@@ -229,19 +229,23 @@ def mix_rp(reac, prod, cutoff_disp=3, ener_r=None, ener_p=None, ener_cut=5, equa
     return traj_pairs
 
 
-def save_mix_rp( traj, input_path1, input_path2):
-    r,p = [],[]
-    for pair in traj:
-        r.append( pair[0] )
-        p.append( pair[1] )
+def get_reaction_tag_from_input_states(input_path1, input_path2):
     input_path1 = os.path.basename(input_path1)
     input_path2 = os.path.basename(input_path2)
     stem1 = Path(input_path1).stem
     stem2 = Path(input_path2).stem
-    
-    output_header = f"pair-{stem1}-{stem2}"
-    write( output_header+'_r.xyz', r)
-    write( output_header+'_p.xyz', p)
+    output = f"{stem1}-AND-{stem2}"
+    return output
+
+def save_mix_rp( traj, input_path1, input_path2):
+    r,p = [],[]
+    for pair in traj:
+        r.append( pair[0] )
+        p.append( pair[1] )        
+    output = get_reaction_tag_from_input_states(input_path1, input_path2)
+    output_header = f"PAIR-{output}"
+    write( output_header+'_R.xyz', r)
+    write( output_header+'_P.xyz', p)
     
 def read_mix_rp(input_part1, input_part2):
     print("Reading from previously generated file...")
