@@ -38,10 +38,10 @@ class Structure_feature:
         f_new = 'SwapRP-' + f_old
         return frames_new, f_new
         
-    # ---------- load trajectories from a list of files ----------
+    # ---------- Step 1: load trajectories from a list of files ----------
     def load_trajectories(self, file_list, if_rp_swap_included=False):
         """
-        file_list = A list of trajectory file paths, or a list of list of traj file paths. 3/4 frames each item.
+        file_list = A list of trajectory file paths, or a list of list of traj file paths. 3 or 4 frames each item.
 
         Returns:
             trajectories : list[tuple[Atoms, Atoms, Atoms, (Atoms)]]  (reactant, TS, product) per file
@@ -56,7 +56,7 @@ class Structure_feature:
                 for f in f_list:
                     frames = read(str(f), index=":")
                     if len(frames) != 3 and len(frames) != 4:
-                        raise ValueError(f"{f} does not contain 3 frames")
+                        raise ValueError(f"{f} does not contain 3 or 4 frames")
                     else:
                         trajectories.append(frames)
                         file_names.append(f)
@@ -68,7 +68,7 @@ class Structure_feature:
             for f in file_list:
                 frames = read(str(f), index=":")
                 if len(frames) != 3 and len(frames) != 4:
-                    raise ValueError(f"{f} does not contain 3 frames")
+                    raise ValueError(f"{f} does not contain 3 or 4 frames")
                 else:
                     trajectories.append(frames)
                     file_names.append(f)
@@ -92,8 +92,7 @@ class Structure_feature:
         (1) The R and t to rotate structures, and translate 
         """
         # See what atoms moved
-        disp, disp_length = find_mic(prod.positions - react.positions, react.cell)   # displacement vector with MIC consideration.         
-        #disp_length = np.linalg.norm(disp, axis=1)  # The displacement distance. 
+        disp, disp_length = find_mic(prod.positions - react.positions, react.cell, pbc=True)   # displacement vector with MIC consideration.         
         moved = disp_length > move_thr 
         # Find what atoms are considered (active)
         active = moved.copy() # True for active atoms
@@ -106,9 +105,14 @@ class Structure_feature:
         active = np.where(active)[0]   # Final 1-D index array for index of active atoms
         
         # The common center (X,Y,Z) of two structures using active atoms
-        pos_react = react.positions[active]
-        pos_prod  = prod.positions[active]
-        common_center = np.mean( pos_react + pos_prod, axis=0 )/2.0  
+        pos_react = react.positions
+        pos_prod = pos_react + disp
+        pos_int = pos_react + disp/2.0
+        
+        pos_react = pos_react[active]
+        pos_prod  = pos_prod[active]
+        common_center = np.mean( pos_int[active] , axis=0 )  
+        #common_center = np.mean( pos_react + pos_prod, axis=0 )/2.0  
         
         # Since we have displacement vector&distance computed already, we can compute invariant info
         disp_length_active = disp_length[active]          # displacement distance, only consider the active atoms
@@ -120,8 +124,8 @@ class Structure_feature:
                                 disp_length_active))       # displacement (primary key)
         idx_max = order_key[-1]
         idx_2nd = order_key[-2]        
-        if np.linalg.norm(np.cross(disp[active][idx_max], disp[active][idx_2nd])) < 1e-6:
-            idx_2nd = order_key[-3]        # fall back if still collinear
+        #if np.linalg.norm(np.cross(disp[active][idx_max], disp[active][idx_2nd])) < 1e-6:
+        #    idx_2nd = order_key[-3]        # fall back if still collinear
         disp_largest        = disp[active][idx_max]
         disp_second_largest = disp[active][idx_2nd]
         
@@ -146,22 +150,23 @@ class Structure_feature:
         
         if len(active) > self.max_feature_dim :
             active = active[-self.max_feature_dim:]  # Consider atoms with the "biggest changes" only.
-        return active, common_center, R, t
+        return active, common_center, R, t, disp
       
-    # ---------- build transformation parameters for trajectories ----------
+    # ---------- Step 2: build transformation parameters for trajectories ----------
     def compute_feature_lists(self, move_thr):
         active_list, rotation_list, center_list, translation_list = [], [], [], []
         energy_list = []
+        #displace_list = []
         for traj in self.trajectories:
             reac, prod = traj[0], traj[-1]
-            active, center, R, t = self.compute_active_info(reac, prod, move_thr)
+            active, center, R, t, _ = self.compute_active_info(reac, prod, move_thr)
             active_list.append( active )
             center_list.append( center )
             rotation_list.append(R)
             translation_list.append(t)
+            #displace_list.append(d)
             if len(active) > self.max_feature_dim:
                 raise ValueError(f'The length of an active list {len(active_list)} is larger than max feature dim. This should never happen at this point') 
-
             # energy #
             e_traj = []
             for f in traj:
@@ -172,12 +177,13 @@ class Structure_feature:
                 e_traj.append( e )
             energy_list.append( e_traj )
 
-        print("Active list and Rotation/Translation info has been generated")
+        print("Active list and Rotation/Translation info has been generated.")
         self.active_list = active_list              # The active list for each trajectory
         self.rotation_list = rotation_list          # The Rotation matrix for each trajectory
         self.translation_list = translation_list    # The Translation matrix for each trajectory
         self.center_list = center_list              # The common center of the frames for each trajectory
         self.traj_energies = energy_list  # The list of energies in traj
+        #self.displace_list = displace_list
         
     # ---------- Apply R and cog to another molecule ----------
     def apply_R_and_t(self, mol: Atoms, R: np.ndarray, t: np.ndarray =[0,0,0]) -> Atoms:
@@ -207,7 +213,9 @@ class Structure_feature:
         cell = frames[0].cell
         pbc = frames[0].pbc 
         ref = frames[0].copy()
+        ref_pos = ref.get_positions()
         unwrapped = [ref]
+        """
         for prev_at, curr_at in zip(frames[:-1], frames[1:]):
             delta = curr_at.positions - prev_at.positions
             delta_mic, _ = find_mic(delta, cell, pbc)
@@ -215,9 +223,14 @@ class Structure_feature:
             new_at = curr_at.copy()
             new_at.positions = new_pos
             unwrapped.append(new_at)
+        """
+        for at in frames[1:]:
+            delta_mic, _ = find_mic( at.positions - ref_pos, cell, pbc )
+            at.positions = ref_pos + delta_mic 
+            unwrapped.append(at)
         return unwrapped
             
-    # ---------- run R/t transformation and write if needed, to generate active trajectory ----------
+    # ---------- Step 3: run R/t transformation and write if needed, to generate active trajectory ----------
     def generate_active_traj(self, output_data_path=None):
         print('Start generating the active trajectories')
         active_trajectories = []
@@ -410,9 +423,9 @@ class Structure_feature:
         batch = F.pad(batch, (0, len(mask) - n_real), value=0)  # pad batch to Nmax so to_dense_batch works
 
         # ---- The final feature data ----
-        data = Data(x = x, ## torch.tensor(x, dtype=torch.float),
+        data = Data(x = x.float(), ## torch.tensor(x, dtype=torch.float),
                     edge_index = edge_index,
-                    edge_attr = edge_attr,
+                    edge_attr = edge_attr.float(),
                     y = target_tensor,
                     mask = mask,
                     batch = batch,
@@ -453,7 +466,7 @@ class Structure_feature:
     # ---------- Input are raw. This is used during prediction when only R and P are known at the begining ---------- #
     def generate_single_representation(self, reac, prod, ts_guess=None, ener_reac=None, ener_prod=None, ener_ts_guess=None):
         # First, get preprocessing information
-        active, center, R, t = self.compute_active_info(reac, prod, move_thr=0.3) # Same as generate_active_traj, but apply to only one traj. 
+        active, center, R, t, _ = self.compute_active_info(reac, prod, move_thr=0.3) # Same as generate_active_traj, but apply to only one traj. 
         if ts_guess is not None:
             traj = [reac, ts_guess, prod]
         else:

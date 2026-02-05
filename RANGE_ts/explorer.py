@@ -1,0 +1,167 @@
+# -*- coding: utf-8 -*-
+"""
+Created on Mon Sep 22 09:57:00 2025
+
+@author: d2j
+"""
+from RANGE_ts.utility import read_trajectory, structure_difference
+
+import numpy as np
+from tqdm import tqdm
+import os
+from pathlib import Path
+
+from ase.io import read, write
+from ase.optimize import BFGS
+from ase.io import read, write
+from ase.calculators.singlepoint import SinglePointCalculator
+from ase.constraints import FixedPlane, FixAtoms
+
+from ase.mep.dimer import DimerControl, MinModeAtoms, MinModeTranslate
+
+from sella import Sella, Constraints
+
+import torch
+
+
+class ts_searcher:
+    def __init__(self, cutoff_length=1e9):
+        self.cutoff_length = cutoff_length
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        
+    def get_rep_structures(self, traj, Force_group_off=False):
+        if Force_group_off or "E_group" not in list(traj[0].info.keys()):
+            rep_indice = np.arange( len(traj) )
+        else:
+            rep_indice = []
+            used_E_and_XYZ = {}
+            for n, atoms in enumerate(traj):
+                E_group = atoms.info["E_group"]
+                XYZ_sim = atoms.info["XYZ_similarity"]
+                if E_group not in list(used_E_and_XYZ.keys()): # A new E group
+                    used_E_and_XYZ[E_group] = [XYZ_sim]
+                    rep_indice.append(n)
+                else: # An exsiting E group
+                    diff = XYZ_sim - np.asarray(used_E_and_XYZ[E_group])
+                    if np.all( np.abs(diff)>0.1 ): # Not close enough to all exsiting structures
+                        rep_indice.append(n)
+                        used_E_and_XYZ[E_group].append( XYZ_sim )
+        return rep_indice
+    
+    def validate_rp_pair(self, reac, prod, cutoff_disp, ener_diff, ener_cut):
+        # Check if one reac and one prod can make a good pair. 
+        # R and P should not have too big E difference
+        if ener_diff > ener_cut:
+            return False
+        # check displacement from r to p
+        disp_mic, disp_length = structure_difference(reac, prod) 
+        index_sorted = np.argsort(disp_length) # displace from low to high
+        disp_max3 = disp_length[ index_sorted[-3:] ]   # The biggest 3 disp
+        # The biggest disp is small enough to consider reac and prod are almost the same
+        if np.mean(disp_max3) > cutoff_disp or disp_max3[-1]<0.3:
+            return False
+        return True    
+    
+    def get_reaction_tag_from_input_states(self, input_path1, input_path2):
+        input_path1 = os.path.basename(input_path1)
+        input_path2 = os.path.basename(input_path2)
+        stem1 = Path(input_path1).stem
+        stem2 = Path(input_path2).stem
+        output = f"{stem1}-AND-{stem2}"
+        return output
+    
+    # data loading from RANGE output (db or xyz) or any xyz trajectory. Select proper part of structures
+    def make_rp_pairs( self, input1, input2, cutoff_input1, cutoff_input2, cutoff_displacement=3, cutoff_energy=5):
+        self.pair_tag = self.get_reaction_tag_from_input_states(input1, input2)
+        traj_1, ener_1, name_1 = read_trajectory( input1 , num=cutoff_input1 )
+        traj_2, ener_2, name_2 = read_trajectory( input2 , num=cutoff_input2 )
+        # Check if there is Energy group info in the input frames, and determine the pool of structures for pairing
+        reac_pool = self.get_rep_structures(traj_1)
+        prod_pool = self.get_rep_structures(traj_2)
+        print(f"Prepared unique states with sizes {len(reac_pool)} and {len(prod_pool)} for pairing")
+        # Now start pairing with the new structure pool
+        traj_pairs = []
+        for i in tqdm(reac_pool, total=len(reac_pool), desc="Pairing: "):
+            for j in prod_pool:        
+                if ener_1 is not None and ener_2 is not None:
+                    v = self.validate_rp_pair(traj_1[i], traj_2[j], cutoff_displacement, abs(ener_2[j]-ener_1[i]) , cutoff_energy)
+                else:
+                    v = self.validate_rp_pair(traj_1[i], traj_2[j], cutoff_displacement, 0, cutoff_energy)
+                if v:
+                    traj_pairs.append( [ traj_1[i], traj_2[j] ] )
+        print(f"Finished piaring reactant/product states... Output pair length {len(traj_pairs)}")
+        if len(traj_pairs)==0:
+            raise ValueError('No pair was found... Check input trajectories or pair settings')
+        else:
+            self.pairs = traj_pairs
+
+    def save_pairs( self, header='PAIR-'):
+        r,p = [],[]
+        for pair in self.pairs:
+            r.append( pair[0] )
+            p.append( pair[1] )        
+        output_header = f"{header}-{self.pair_tag}"
+        write( output_header+'_R.xyz', r)
+        write( output_header+'_P.xyz', p)
+    
+    def read_pairs(self, input_R, input_P):
+        print("Reading from previously generated file...")
+        part1 = read(input_R, index=":")
+        part2 = read(input_P, index=":")
+        self.pairs  = [ [r,p] for r,p in zip(part1, part2) ]
+        print( 'Finish reading: ', input_R, input_P, f' and get {len(self.pairs)} frames' ) 
+        
+
+    def load_predicted_TS(self, input_dict=None, input_R=None, input_TS=None, input_P=None):
+        if input_dict is not None:
+            data = input_dict['all_data']
+            self.traj_R, self.traj_TS, self.traj_P = data[0],data[1],data[2]
+        elif input_R is not None and input_TS is not None and input_P is not None:
+            self.traj_R  = read(input_R, index=":")
+            self.traj_TS = read(input_TS, index=":")
+            self.traj_P  = read(input_P, index=":")
+        else:
+            raise ValueError('No valid input R, TS, and P sets')
+        
+    def refine_TS(self, ase_calculator, refine_method, FixAtomID=None):
+
+        self.refined_traj_R, self.refined_traj_TS, self.refined_traj_P  = [],[],[]
+        final_frame_indice = []
+        for n,atoms in tqdm(enumerate(self.traj_TS), total=len(self.traj_TS), desc="Refine TS progress: "):
+            atoms_R = self.traj_R[n]
+            atoms_P = self.traj_P[n]
+            pe_R = atoms_R.get_potential_energy()
+            pe_P = atoms_P.get_potential_energy()
+            
+            if FixAtomID is not None:
+                atoms.set_constraint( FixAtoms(indices=FixAtomID) )
+            atoms.calc = ase_calculator
+            
+            # Single point energy
+            if refine_method in [0,'Singlepoint']: 
+                pe_TS = atoms.get_potential_energy()
+            # Saddle point optimization be Sella
+            elif refine_method in [1,'Sella']: 
+                dyn = Sella(atoms)  #constraints=cons, trajectory='test_emt.traj',
+                dyn.run( fmax=0.05, steps=300 )
+                pe_TS = atoms.get_potential_energy()
+            # Use Dimer method implemented in ASE
+            elif refine_method in [2,'Dimer']: 
+                d_control = DimerControl(initial_eigenmode_method='gauss', #displacement_method='vector',
+                                         dimer_separation=0.01,)# logfile='dimer.log')
+                d_atoms = MinModeAtoms(atoms, d_control)
+                with MinModeTranslate( d_atoms ) as opt: # trajectory='dimer.traj' , logfile='dimer.log'
+                    opt.run(fmax=0.05)
+                pe_TS = atoms.get_potential_energy()
+            else:
+                raise ValueError('refine_method is not supported')
+                
+            if True: #(pe_R+pe_P)/2 + 2 > pe1:
+                atoms.calc = SinglePointCalculator(atoms, energy=pe_TS) # To avoid fake energy from the same calculator
+                final_frame_indice.append( [n, pe_TS, pe_TS-pe_R, pe_TS-pe_P] )
+                self.refined_traj_R.append( atoms_R )
+                self.refined_traj_TS.append( atoms )
+                self.refined_traj_P.append( atoms_P )
+                
+        for f in final_frame_indice:
+            print( f )

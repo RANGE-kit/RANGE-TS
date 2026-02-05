@@ -102,6 +102,7 @@ class GNNtrainer:
             print("--> Initialize ML model...")
             self.start_epoch = 1
             self.model = nn_GNN(**self.hp).to(self.device)
+            self.model = self.model.float()  # Convert model to float32
             self.opt = torch.optim.AdamW(self.model.parameters(), lr=self.lr_start, weight_decay=self.weight_decay) # Consider weight decay (L2 regularization)
             self.sched = torch.optim.lr_scheduler.ReduceLROnPlateau(self.opt, patience=8, factor=0.3, min_lr=1e-6)
         else:  # Restart training 
@@ -109,6 +110,7 @@ class GNNtrainer:
             ckpt = torch.load(self.current_model_pt, map_location=self.device)
             self.model = nn_GNN(**ckpt["hp"]).to(self.device)
             self.model.load_state_dict( ckpt["model_state"] )
+            self.model = self.model.float()  # Convert model to float32
             self.model.eval()
 
             if force_lr is not None:
@@ -124,7 +126,7 @@ class GNNtrainer:
             self.start_epoch = ckpt["epoch"] + 1
             if self.best == 1e3:
                 self.best = ckpt["best_loss"]
-                
+        
         # Know the model
         print('  Model information: ')
         total_num_para = 0
@@ -338,9 +340,12 @@ class GNNpredictor:
     # Compute one TS based on input structure
     def compute_ts(self, data_item, RP_order ):
         if RP_order==0:
-            reac, prod, ts_true, ts_guess, ener_reac, ener_prod, ener_ts_true, ener_ts_guess = data_item            
+            reac, prod, ts_true, ts_guess, ener_reac, ener_prod, ener_ts_true, ener_ts_guess = data_item
         elif RP_order==1:
-            prod, reac, ts_true, ts_guess, ener_prod, ener_reac, ener_ts_true, ener_ts_guess = data_item   
+            prod, reac, ts_true, ts_guess, ener_prod, ener_reac, ener_ts_true, ener_ts_guess = data_item
+        # The interpolated position between reac and prod
+        disp, _ = structure_difference(prod, reac) 
+        interpolated_pos = reac.get_positions() + disp/2
 
         # Data preparation to graph feature
         data, active_R, active_P, active_TS_guess, active, center, R, t = self.struct_feat.generate_single_representation( reac, prod, ts_guess, ener_reac, ener_prod, ener_ts_guess )            
@@ -362,7 +367,7 @@ class GNNpredictor:
                 active_ts = self.struct_feat.reverse_R_and_t(active_ts, R, t)  # Reverse the preprocess for TS structure
                 #  Write TS back in ASE
                 ts_pred = reac.copy()    # The original structure system
-                ts_pred.positions = (reac.get_positions() + prod.get_positions())/2.0 # The center point (interpolation of reac/prod)
+                ts_pred.positions = interpolated_pos # The center point (interpolation of reac/prod)
                 ts_pred.positions[active] = active_ts.get_positions()   # Update active atom coord
             
             else:  # Make the TS structure with guess
@@ -508,7 +513,7 @@ class GNNpredictor:
                                 f1.write( line )
                     
             elif self.data_mode in [10,11]:
-                print("Prediction completed")
+                print("Prediction completed...")
                 if not skip_output_write:
                     write( self.output_db_header+typ+'_R.xyz',  output_traj[0])
                     write( self.output_db_header+typ+'_TS.xyz',  output_traj[1])
@@ -516,7 +521,8 @@ class GNNpredictor:
             
             # return output for analysis
             all_outputs[typ] = output_traj
-        return all_outputs
+        self.data = all_outputs
+        #return all_outputs
                     
     def save_log(self):
         with open(f'{self.output_db_header}_Model_Info.log','w') as f1:

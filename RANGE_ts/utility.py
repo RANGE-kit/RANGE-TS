@@ -14,9 +14,8 @@ from ase.db import connect
 from ase.io import read, write
 
 import os
-from pathlib import Path
-
-from tqdm import tqdm
+#from pathlib import Path
+#from tqdm import tqdm
 
 
 def determine_model_name(model_pt_header, ignore_existing=False):
@@ -36,7 +35,7 @@ def structure_check(atoms, atom_indices):
     dmat = at.get_all_distances(mic=True)
     i, j = np.triu_indices(dmat.shape[0], k=1) # Upper triangle without diagonal
     d = dmat[i,j]
-    return np.all(d>0.4)
+    return np.all(d>0.5)
 
 def structure_difference(at1, at2, pbc=True):
     cell = at1.get_cell()
@@ -175,95 +174,9 @@ def read_trajectory( traj_path, num ):
         ener1 = ener
         name1 = name
 
-    print( f'Finish reading {traj_path} with {len(traj)} frames and get {len(traj1)} initial frames')
+    print( f'Finished reading {len(traj)} frames and get {len(traj1)} initial frames with current selection')
     ener1 = np.asarray(ener1)
     return traj1, ener1, name1
 
 
-def get_rep_structures(traj, Force_group_off=False):
-    if Force_group_off or "E_group" not in list(traj[0].info.keys()):
-        rep_indice = np.arange( len(traj) )
-    else:
-        rep_indice = []
-        used_E_and_XYZ = {}
-        for n, atoms in enumerate(traj):
-            E_group = atoms.info["E_group"]
-            XYZ_sim = atoms.info["XYZ_similarity"]
-            if E_group not in list(used_E_and_XYZ.keys()): # A new E group
-                used_E_and_XYZ[E_group] = [XYZ_sim]
-                rep_indice.append(n)
-            else: # An exsiting E group
-                diff = XYZ_sim - np.asarray(used_E_and_XYZ[E_group])
-                if np.all( np.abs(diff)>0.1 ): # Not close enough to all exsiting structures
-                    rep_indice.append(n)
-                    used_E_and_XYZ[E_group].append( XYZ_sim )
-    return rep_indice
 
-
-def validate_rp_pair(reac, prod, cutoff_disp, ener_diff, ener_cut, equalAtoms):
-    # Check if one reac and one prod can make a good pair. 
-    #valid = True
-    
-    # R and P should not have too big E difference
-    if ener_diff > ener_cut:
-        return False
-
-    # check displacement from r to p
-    disp_mic, disp_length = structure_difference(reac, prod) 
-    index_sorted = np.argsort(disp_length) # displace from low to high
-    # The biggest 3 disp
-    disp_max3 = disp_length[ index_sorted[-3:] ] 
-    # The biggest disp is small enough to consider reac and prod are almost the same
-    if np.mean(disp_max3) > cutoff_disp or disp_max3[-1]<0.3:
-        return False
-    
-    return True
-            
-
-def mix_rp(reac, prod, cutoff_disp=3, ener_r=None, ener_p=None, ener_cut=5, equalAtoms=[]):
-    # Check if there is Energy group info in the input frames, and determine the pool of structures for pairing
-    reac_pool = get_rep_structures(reac)  # The index of the unique frames
-    prod_pool = get_rep_structures(prod)  
-    print(f"Got final input states with sizes: {len(reac_pool)} and {len(prod_pool)}")
-    
-    # Now start pairing with the new structure pool
-    traj_pairs = []
-    for i in tqdm(reac_pool, total=len(reac_pool), desc="Pairing: "):
-        for j in prod_pool:
-            if ener_r is not None and ener_p is not None:
-                v = validate_rp_pair(reac[i], prod[j], cutoff_disp, abs(ener_p[j]-ener_r[i]) , ener_cut, equalAtoms)
-            else:
-                v = validate_rp_pair(reac[i], prod[j], cutoff_disp, 0, ener_cut, equalAtoms)
-            if v:
-                traj_pairs.append( [ reac[i], prod[j] ] )
-    print(f"Reactant/product pairs are prepared... Input length {len(reac)} {len(prod)}. Output pair length {len(traj_pairs)}")
-    if len(traj_pairs)==0:
-        raise ValueError('No pair was found... Check input trajectories or pair settings')
-    return traj_pairs
-
-
-def get_reaction_tag_from_input_states(input_path1, input_path2):
-    input_path1 = os.path.basename(input_path1)
-    input_path2 = os.path.basename(input_path2)
-    stem1 = Path(input_path1).stem
-    stem2 = Path(input_path2).stem
-    output = f"{stem1}-AND-{stem2}"
-    return output
-
-def save_mix_rp( traj, input_path1, input_path2):
-    r,p = [],[]
-    for pair in traj:
-        r.append( pair[0] )
-        p.append( pair[1] )        
-    output = get_reaction_tag_from_input_states(input_path1, input_path2)
-    output_header = f"PAIR-{output}"
-    write( output_header+'_R.xyz', r)
-    write( output_header+'_P.xyz', p)
-    
-def read_mix_rp(input_part1, input_part2):
-    print("Reading from previously generated file...")
-    part1 = read(input_part1, index=":")
-    part2 = read(input_part2, index=":")
-    traj = [ [r,p] for r,p in zip(part1, part2) ]
-    print( 'Finish reading: ',input_part1, input_part2, f' and get {len(traj)} frames' ) 
-    return traj

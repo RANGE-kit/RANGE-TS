@@ -102,23 +102,23 @@ class mGNN_e(nn.Module):
 Training parts
 """
 # ---------- atom overlap penalty ----------
-def clash_penalty(pred, mask, min_sep=0.8, steepness=2):
+def clash_penalty(pred, mask, min_sep=0.7, steepness=2):
     B, N, _ = pred.shape
-    # 1. pairwise distances  (out-of-place)
     D = torch.cdist(pred, pred)                           # (B,N,N)
-
-    # 2. mask out diagonal and padded atoms
+    pair_mask = mask.unsqueeze(1) & mask.unsqueeze(2)     # (B, N, N)
+    # Exclude self-interactions
     eye = torch.eye(N, device=pred.device, dtype=torch.bool)
-    m = mask.unsqueeze(1) * mask.unsqueeze(2)           # (B,N,N)
-    D = D.masked_fill(eye, 1e3)                           # NOT in-place
-
-    # 3. penalty
+    pair_mask = pair_mask & ~eye
+    pair_mask = pair_mask & torch.triu( torch.ones(N, N, device=pred.device, dtype=torch.bool), diagonal=1 ) # count each pair once (upper triangle)
+    # Soft clash penalty
     too_close = F.relu(min_sep - D)
-    penalty = (too_close ** steepness * m).sum() / m.sum().clamp(min=1)
-    return penalty
+    penalty = (too_close ** steepness * pair_mask).sum()
+    
+    norm = pair_mask.sum().clamp(min=1) # Normalize
+    return penalty / norm
 
 # ---------- masked loss ----------
-def masked_loss(ts_pred, mask, ener_pred, data, energy_ignored=True, lambda_clash=0.01, alpha_disp=0.2, alpha_energy=1 ):
+def masked_loss(ts_pred, mask, ener_pred, data, energy_ignored=True, lambda_clash=0.01, alpha_disp=1, alpha_energy=1 ):
     # The target TS geometry term, no energy
     
     if ts_pred is not None:  # Fresh geometry prediction
@@ -136,11 +136,13 @@ def masked_loss(ts_pred, mask, ener_pred, data, energy_ignored=True, lambda_clas
         rmse_masked = torch.sqrt(mse_masked)
 
         # Displacement corrected, weighted RMSE:
-        #disp_dense, _ = to_dense_batch(data.x[:, 1:2], data.batch, max_num_nodes=mask.size(1))     # The displacement from reac to prod. Shape (B,Nmax,1)
-        #mean_disp = disp_dense.mean(dim=1, keepdim=True) + 1e-8
-        w = 1.0 #+ alpha_disp * (disp_dense / mean_disp)    # weight = 1 + alpha * disp / mean(disp)
-        mse_w = (w * mse_per_node * mask).sum() / mask.sum()
-        wrmse_masked = torch.sqrt(mse_w)
+        disp_dense, _ = to_dense_batch(data.x[:,-1:], data.batch, max_num_nodes=mask.size(1))     # The displacement from reac to prod. Shape (B,Nmax,1)
+        disp_dense = disp_dense.squeeze(-1).detach() # Shape from (B,N,1) to (B,N): disp of each node
+        weights = disp_dense**2
+        weights = weights / (weights.mean() + 1e-8)
+        wmse_per_node = alpha_disp * weights * mse_per_node 
+        wmse_masked = (wmse_per_node*mask).sum() / mask.sum()  
+        wrmse_masked = torch.sqrt(wmse_masked)
 
         # Overlap penalty
         if lambda_clash > 0:
@@ -172,10 +174,10 @@ def train_epoch(model, loader, optimizer, device, energy_ignored=True):
     total_mae, total_rmse, total_wrmse = 0., 0., 0.
     for n, data in enumerate(loader):
         data = data.to(device)
-        optimizer.zero_grad()
+        optimizer.zero_grad(set_to_none=True)
         pred, mask, pred_ener = model(data)
         loss_mae, loss_rmse, loss_wrmse = masked_loss(pred, mask, pred_ener, data, energy_ignored)
-        loss_rmse.backward()
+        loss_rmse.backward()  ### Which metric in optimization
         nn.utils.clip_grad_norm_(model.parameters(), 5.0)  # stabilizes training and reduces RMSE variance.
         optimizer.step()
         total_mae += loss_mae.item() 

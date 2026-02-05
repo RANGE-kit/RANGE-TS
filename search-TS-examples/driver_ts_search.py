@@ -5,14 +5,16 @@ Created on Mon Sep 22 09:57:00 2025
 @author: d2j
 """
 from RANGE_ts.model_trainer_predictor import GNNpredictor
-from RANGE_ts.utility import read_trajectory, mix_rp, save_mix_rp, read_mix_rp, get_reaction_tag_from_input_states
 from RANGE_ts.model_nn import mGNN
+from RANGE_ts.explorer import ts_searcher
 
-import matplotlib.pyplot as plt
-import numpy as np
+#import matplotlib.pyplot as plt
+#import numpy as np
 import argparse, json
 
-import torch
+#import torch
+
+from mace.calculators import MACECalculator, mace_mp
 
 import os
 os.environ['KMP_DUPLICATE_LIB_OK'] = 'True'
@@ -22,31 +24,39 @@ os.environ['KMP_DUPLICATE_LIB_OK'] = 'True'
 parser = argparse.ArgumentParser()
 parser.add_argument('--model',   type=str, help='model path', default='next-master_model.pt')
 parser.add_argument('--swap_rp', type=str, help='if swap R and P position during prediction', default='off') # off, on, both
-
 parser.add_argument('--state1', type=str, help='state 1 trajectory path', default='state1.db')
 parser.add_argument('--state2', type=str, help='state 2 trajectory path', default='state2.db')
 #parser.add_argument('--equalAtoms', type=json.loads, help='A list of lists for equal atoms ID', default=[]) # e.g. [ [1,3], [7,8,9] ]
 
-#args = parser.parse_args( )
-model="/global/cfs/cdirs/m3269/difan/transition_state/next-master_model.pt"
-args = parser.parse_args( ['--model', model, '--state1', 'group-valid-03.xyz', '--state2', 'group-valid-04.xyz' ] )
+#args = parser.parse_args()
+model= "../model-training/next-master_model.pt" #"/global/cfs/cdirs/m3269/difan/transition_state/next-master_model.pt"
+args = parser.parse_args( ['--model', model, '--state1', 'case-11-Propane_gC3N4/group-valid-01.xyz', '--state2', 'case-11-Propane_gC3N4/group-valid-02.xyz' ] )
 print( args )
 
-""" --- data loading from RANGE output (db or xyz) or any xyz trajectory. Select proper part of structures -------- """
-traj_1, ener_1, name_1 = read_trajectory( args.state1 , num=3.0 )
-traj_2, ener_2, name_2 = read_trajectory( args.state2 , num=3.0 )
-input_data = mix_rp( traj_1, traj_2 , cutoff_disp=3 )
-#save_mix_rp( input_data, args.state1, args.state2 )  # Save mixed info
-""" --- Or load from a previously generated data -------- """
-#input_data = read_mix_rp('pair-valid-01-valid-02_r.xyz', 'pair-valid-01-valid-02_p.xyz')
+""" Workflow:
+Use searcher to make R/P pairs
+Use predictor to get TS for each R/P pair
+Use searcher again to refine TS by calculations
+"""
+# Make pairs
+ts_search = ts_searcher()
+ts_search.make_rp_pairs( input1=args.state1, input2=args.state2, cutoff_input1=1.0, cutoff_input2=1.0, cutoff_displacement=2)
 
-""" --- Prediction  -------- """
-reaction_tag = get_reaction_tag_from_input_states(args.state1, args.state2)
+# Predict TS
 predictor = GNNpredictor(args)
 predictor.load_model(mGNN)
-predictor.load_data( input_data , reaction_tag, mode='new')  
-ts = predictor.make_prediction( skip_output_write=False )
+predictor.load_data( ts_search.pairs , ts_search.pair_tag, mode='new')  
+predictor.make_prediction( skip_output_write=False )
 #predictor.save_log()
 
-#print( ts )
-
+# Refine TS
+ts_search.load_predicted_TS(predictor.data)
+#ts_search.load_predicted_TS(input_R='OUTPUT_group-valid-01-AND-group-valid-02_RP_all_data_R.xyz', 
+#                            input_TS='OUTPUT_group-valid-01-AND-group-valid-02_RP_all_data_TS.xyz', 
+#                            input_P='OUTPUT_group-valid-01-AND-group-valid-02_RP_all_data_P.xyz',
+#                            )
+model_path = 'mace-mpa-0-medium.model' # '/global/homes/z/zdf/software/mace-mpa-0-medium.model'
+ase_calculator = mace_mp(model=model_path, dispersion=True, default_dtype="float64", device='cuda')
+# If we want to fix certrain atoms, we need to provide a list of specific atom indice
+FrozenAtoms = [ at.index for at in ts_search.traj_TS[0] if at.symbol in ['N'] ]
+ts_search.refine_TS( ase_calculator, refine_method=0, FixAtomID=FrozenAtoms )

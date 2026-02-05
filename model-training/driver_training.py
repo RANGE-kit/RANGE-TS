@@ -16,7 +16,7 @@ import os
 os.environ['KMP_DUPLICATE_LIB_OK'] = 'True'
 
 # Set the seed for reproducibility
-np.random.seed(42)
+np.random.seed(142)
 
 """ --- Parameter parser -------- """
 parser = argparse.ArgumentParser()
@@ -25,7 +25,7 @@ parser.add_argument('--cutoff_active', type=float, default=5.0,  help='cutoff fo
 parser.add_argument('--cutoff_graph',  type=float, default=5.0,  help='cutoff for graph neighbor')
 parser.add_argument('--hidden',  type=int, default=24, help='hidden layer size')
 parser.add_argument('--nlayer',  type=int, default=2,  help='Num of layers')
-parser.add_argument('--force_model',  type=str, default='single-master_model.pt',  help='Force restart from a model')
+parser.add_argument('--force_model',  type=str, default='master_model.pt',  help='Force restart from a model')
 
 args = parser.parse_args()
 print( 'Input args: ', args )
@@ -44,7 +44,7 @@ input_xyz3 = sorted([ os.path.join(input_structure_path3,f) for f in os.listdir(
 # Final input: pick one
 #input_xyz , name_tag = input_xyz1 , 'trans1x'
 #input_xyz , name_tag = input_xyz3 , 'oc20neb'
-input_xyz , name_tag = [ np.random.choice( input_xyz1, size=500, replace=False).tolist(), input_xyz3] , 'bothset'
+input_xyz , name_tag = [ np.random.choice( input_xyz1, size=400, replace=False).tolist(), input_xyz3] , 'bothset'
 #input_xyz = input_xyz[:100]
 
 """
@@ -55,6 +55,6 @@ input_xyz, name_tag = sorted([ os.path.join(structure_path,f) for f in os.listdi
 """ --- training  -------- """
 trainer = GNNtrainer(args, input_xyz , name_tag)
 trainer.prepare_data( if_rp_swap_included=True )
-trainer.prepare_model( mGNN, force_lr=1e-4, force_weight_decay=1e-3 ) # 1e-3,1e-4 for training, 1e-4,1e-3 for tuning
-trainer.train_model( patience_max=20 )
+trainer.prepare_model( mGNN, force_lr=1e-3, force_weight_decay=1e-4 ) # 1e-3,1e-4 for training, 1e-4,1e-3 for tuning
+trainer.train_model( patience_max=50 )
 trainer.test_model()

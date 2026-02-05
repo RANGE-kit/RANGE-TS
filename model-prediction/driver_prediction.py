@@ -22,7 +22,7 @@ parser.add_argument('--model',   type=str, help='model path', default='next-mast
 parser.add_argument('--swap_rp', type=str, help='if swap R and P position', default='off') # off, on, both
 
 #args = parser.parse_args( )
-args = parser.parse_args( ['--model', '../model-training/next-single-master_model.pt'] )
+args = parser.parse_args( ['--model', '../model-training/next-master_model.pt'] )
 
 print( 'Input args: ', args )
 
@@ -43,8 +43,8 @@ input_structure_path21 = structure_path + data_path21
 input_xyz21 = sorted([ os.path.join(input_structure_path21,f) for f in os.listdir(input_structure_path21) if '.xyz' in f ])
 
 # Final input: pick one
-#input_xyz , name_tag = input_xyz1 , 'trans1x'
-input_xyz , name_tag = input_xyz3 , 'oc20neb'
+input_xyz , name_tag = input_xyz1 , 'trans1x'
+#input_xyz , name_tag = input_xyz3 , 'oc20neb'
 #input_xyz , name_tag = [input_xyz1, input_xyz3] , 'bothset'
 #input_xyz , name_tag = input_xyz21 , 'colinb97'
 
