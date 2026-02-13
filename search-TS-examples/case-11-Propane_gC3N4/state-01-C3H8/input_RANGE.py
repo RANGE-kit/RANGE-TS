@@ -30,8 +30,8 @@ os.environ['KMP_DUPLICATE_LIB_OK'] = 'True'
 
 # Provide user input
 xyz_path = '../xyz_structures/'
-comp1 = os.path.join(xyz_path, 'mace-opted-box32singlelayer-C3N4-surf-Pt4.xyz' )
-comp2 = os.path.join(xyz_path, 'C3H8-propane.xyz')
+comp1 = os.path.join(xyz_path, 'box32singlelayer-C3N4-surf-Pt4.xyz' )
+comp2 = os.path.join(xyz_path, 'C3H8.xyz')
 
 input_molecules = [ comp1, comp2 ]
 input_num_of_molecules = [1,1]
@@ -60,8 +60,8 @@ geo_opt_parameter = dict(fmax=0.05, steps=300)#, ase_constraint=ase_constraint)
 
 # for ASE
 #ase_calculator = XTB(method="GFN2-xTB") 
-model_path = '/global/homes/z/zdf/software/mace-mpa-0-medium.model'
-ase_calculator = mace_mp(model=model_path, dispersion=True, default_dtype="float64", device='cuda')
+model_path = '/global/cfs/cdirs/m4621/difan/mace_foundation_models/mace-mh-1.model'
+ase_calculator = mace_mp(model=model_path, dispersion=True, default_dtype="float64", device='cuda', head='omat_pbe')
 
 #geo_opt_parameter = dict(fmax=0.02, steps=500)
 computation = energy_computation(templates = cluster_template, 
@@ -73,7 +73,7 @@ computation = energy_computation(templates = cluster_template,
                                  if_coarse_calc = True, 
                                  coarse_calc_para = coarse_opt_parameter,
                                  save_output_level = 'Simple',
-                                 check_structure_sanity = (cluster,[1]), 
+                                 #check_structure_sanity = (cluster,[1]), 
                                  )
 
 """
@@ -104,4 +104,3 @@ optimization = GA_ABC(computation.obj_func_compute_energy, cluster_boundary,
                       )
 optimization.run(print_interval=1, if_return_results=False)
 
-print( "Step 4: See results: use analysis script" )

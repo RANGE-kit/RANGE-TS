@@ -28,6 +28,7 @@ class ts_searcher:
     def __init__(self, cutoff_length=1e9):
         self.cutoff_length = cutoff_length
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.pair_tag = ''
         
     def get_rep_structures(self, traj, Force_group_off=False):
         if Force_group_off or "E_group" not in list(traj[0].info.keys()):
@@ -112,7 +113,7 @@ class ts_searcher:
         print( 'Finish reading: ', input_R, input_P, f' and get {len(self.pairs)} frames' ) 
         
 
-    def load_predicted_TS(self, input_dict=None, input_R=None, input_TS=None, input_P=None):
+    def load_predicted_TS(self, input_dict=None, input_R=None, input_TS=None, input_P=None, frames_max=None):
         if input_dict is not None:
             data = input_dict['all_data']
             self.traj_R, self.traj_TS, self.traj_P = data[0],data[1],data[2]
@@ -120,13 +121,30 @@ class ts_searcher:
             self.traj_R  = read(input_R, index=":")
             self.traj_TS = read(input_TS, index=":")
             self.traj_P  = read(input_P, index=":")
+            if self.pair_tag=='':
+                self.pair_tag = input_TS.replace('_TS.xyz','')
+            if frames_max is not None:
+                self.traj_R = self.traj_R[:frames_max]
+                self.traj_TS= self.traj_TS[:frames_max]
+                self.traj_P = self.traj_P[:frames_max]
         else:
             raise ValueError('No valid input R, TS, and P sets')
+
+    def pre_optimization(self, ase_calculator, FixAtomID=None):
+        # To pre-optimized the structure before TS optimization. We can freeze TS active part and relax the relax so that they don't need to be optimized in TS opt.
+        preopt_TS = []
+        for n,atoms in tqdm(enumerate(self.traj_TS), total=len(self.traj_TS), desc="Pre-optimization progress: "):
+            if FixAtomID is not None:
+                atoms.set_constraint( FixAtoms(indices=FixAtomID) )
+            atoms.calc = ase_calculator
+            dyn = BFGS(atoms, logfile=None )
+            dyn.run( fmax=0.05, steps=50 )
+            preopt_TS.append( atoms )
+        self.traj_TS = preopt_TS
         
     def refine_TS(self, ase_calculator, refine_method, FixAtomID=None):
-
         self.refined_traj_R, self.refined_traj_TS, self.refined_traj_P  = [],[],[]
-        final_frame_indice = []
+        self.final_frames = []
         for n,atoms in tqdm(enumerate(self.traj_TS), total=len(self.traj_TS), desc="Refine TS progress: "):
             atoms_R = self.traj_R[n]
             atoms_P = self.traj_P[n]
@@ -143,7 +161,7 @@ class ts_searcher:
             # Saddle point optimization be Sella
             elif refine_method in [1,'Sella']: 
                 dyn = Sella(atoms)  #constraints=cons, trajectory='test_emt.traj',
-                dyn.run( fmax=0.05, steps=300 )
+                dyn.run( fmax=0.05, steps=500 )
                 pe_TS = atoms.get_potential_energy()
             # Use Dimer method implemented in ASE
             elif refine_method in [2,'Dimer']: 
@@ -151,17 +169,25 @@ class ts_searcher:
                                          dimer_separation=0.01,)# logfile='dimer.log')
                 d_atoms = MinModeAtoms(atoms, d_control)
                 with MinModeTranslate( d_atoms ) as opt: # trajectory='dimer.traj' , logfile='dimer.log'
-                    opt.run(fmax=0.05)
+                    opt.run(fmax=0.05, steps=500 )
                 pe_TS = atoms.get_potential_energy()
             else:
                 raise ValueError('refine_method is not supported')
                 
             if True: #(pe_R+pe_P)/2 + 2 > pe1:
                 atoms.calc = SinglePointCalculator(atoms, energy=pe_TS) # To avoid fake energy from the same calculator
-                final_frame_indice.append( [n, pe_TS, pe_TS-pe_R, pe_TS-pe_P] )
+                self.final_frames.append( [n, pe_TS, pe_TS-pe_R, pe_TS-pe_P] )
                 self.refined_traj_R.append( atoms_R )
                 self.refined_traj_TS.append( atoms )
                 self.refined_traj_P.append( atoms_P )
-                
-        for f in final_frame_indice:
-            print( f )
+
+    def print_energies(self):
+        print('Index, TS, TS-R, TS-P')
+        for f in self.final_frames:
+            print( f"{f[0]:<6} {f[1]:.3f} {f[2]:.3f} {f[3]:.3f} " )
+
+    def save_refined_TS(self):
+        write( 'refined_'+ self.pair_tag+'_R.xyz' , self.refined_traj_R  )
+        write( 'refined_'+ self.pair_tag+'_TS.xyz', self.refined_traj_TS )
+        write( 'refined_'+ self.pair_tag+'_P.xyz' , self.refined_traj_P  )
+

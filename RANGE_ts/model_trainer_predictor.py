@@ -367,7 +367,7 @@ class GNNpredictor:
                 active_ts = self.struct_feat.reverse_R_and_t(active_ts, R, t)  # Reverse the preprocess for TS structure
                 #  Write TS back in ASE
                 ts_pred = reac.copy()    # The original structure system
-                ts_pred.positions = interpolated_pos # The center point (interpolation of reac/prod)
+                #ts_pred.positions = interpolated_pos # The center point (interpolation of reac/prod)
                 ts_pred.positions[active] = active_ts.get_positions()   # Update active atom coord
             
             else:  # Make the TS structure with guess
