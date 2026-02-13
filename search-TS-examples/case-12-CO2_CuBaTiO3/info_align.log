@@ -1,2 +1,0 @@
- python ../clean_structure_pool.py  --group 0 1 2 --shift 10 10 8
-

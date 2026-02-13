@@ -7,7 +7,8 @@ Created on Wed Jun  4 09:09:47 2025
 
 
 from RANGE_go.cluster_model import cluster_model
-from RANGE_ts.utility import read_trajectory, structure_difference, alignment
+from RANGE_go.input_output import read_trajectory
+from RANGE_go.utility import structure_difference, alignment
 
 import numpy as np
 #import matplotlib.pyplot as plt
@@ -36,32 +37,31 @@ args = parser.parse_args()
 print( args )
 
 # Here is case-dependent conditions to check structure. Modified based on RANGE_go.utility.check_structure
-check_atom_connectivity = [ ['Ba','Ti','O'], ['C','O','H'], ['H'], [] ]  # Use empty list for no-check
-check_atom_displacement = [ ['O'], [], [], [] ]  # Use empty list for no-check
+check_atom_connectivity = [  ['Ba','Ti','O'], ['C','O','H'], ['H','O'], [] ]  # Use empty list for no-check
+check_atom_displacement = [ [], [], [], [] ]  # Use empty list for no-check
 
 """
 ------------------------------------------------------------
 | Cluster information should agree with generation setting  |
 ------------------------------------------------------------
 """
-xyz_path = '../../xyz_structures/'
-
+xyz_path = '../'
 comp1 = os.path.join(xyz_path, 'BaTiO3_Cu13.xyz' )
 
-#comp2 = os.path.join(xyz_path, 'CO2.xyz')
-#comp3 = os.path.join(xyz_path, 'H2.xyz')
-#input_molecules = [ comp1, comp2, comp3 ]
-#input_num_of_molecules = [1,1,1]
+comp2 = os.path.join(xyz_path, 'CO2.xyz')
+comp3 = os.path.join(xyz_path, 'H2.xyz')
+input_molecules = [ comp1, comp2, comp3 ]
+input_num_of_molecules = [1,1,1]
 
 #comp2 = os.path.join(xyz_path, 'CO2.xyz')
 #comp3 = os.path.join(xyz_path, 'H.xyz')
 #input_molecules = [ comp1, comp2, comp3 ]
 #input_num_of_molecules = [1,1,2]
 
-comp2 = os.path.join(xyz_path, 'CO.xyz')
-comp3 = os.path.join(xyz_path, 'OH2.xyz')
-input_molecules = [ comp1, comp2, comp3 ]
-input_num_of_molecules = [1,1,1]
+#comp2 = os.path.join(xyz_path, 'CO.xyz')
+#comp3 = os.path.join(xyz_path, 'OH2.xyz')
+#input_molecules = [ comp1, comp2, comp3 ]
+#input_num_of_molecules = [1,1,1]
 
 # We just need the cluster class to use its functions/vars for the cluster components, so here we just make a fake cluster
 cluster = cluster_model(input_molecules, input_num_of_molecules, ['at_position']*len(input_molecules), [()]*len(input_molecules),
@@ -230,3 +230,23 @@ with open(args.log,'w') as f1:
 
 print( "Total output frames:", len(output_traj) )
 write( args.output, output_traj )
+
+# Shall we write another file containing only the representative frames?
+if tags is not None:
+    rep_indice = []            
+    used_E_and_XYZ = {}           
+    for n, atoms in enumerate(output_traj):
+        E_group = atoms.info["E_group"]
+        XYZ_sim = atoms.info["XYZ_similarity"]
+        if E_group not in list(used_E_and_XYZ.keys()): # A new E group
+            used_E_and_XYZ[E_group] = [XYZ_sim]
+            rep_indice.append(n)
+        else: # An exsiting E group
+            diff = XYZ_sim - np.asarray(used_E_and_XYZ[E_group])
+            if np.all( np.abs(diff)>0.1 ): # Not close enough to all exsiting structures
+                rep_indice.append(n)
+                used_E_and_XYZ[E_group].append( XYZ_sim )
+    rep_traj = [ output_traj[i] for i in rep_indice ]
+    print( "Total output Representative frames:", len(rep_traj) )
+    write( 'Representative_'+args.output, rep_traj )
+
