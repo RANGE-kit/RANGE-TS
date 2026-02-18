@@ -12,12 +12,14 @@ import os
 from pathlib import Path
 
 from ase.io import read, write
-from ase.optimize import BFGS
+from ase.optimize import BFGS, MDMin, FIRE
 from ase.io import read, write
 from ase.calculators.singlepoint import SinglePointCalculator
 from ase.constraints import FixedPlane, FixAtoms
 
 from ase.mep.dimer import DimerControl, MinModeAtoms, MinModeTranslate
+from ase.mep import NEB, SingleCalculatorNEB
+from ase.mep.neb import interpolate
 
 from sella import Sella, Constraints
 
@@ -122,13 +124,24 @@ class ts_searcher:
             self.traj_TS = read(input_TS, index=":")
             self.traj_P  = read(input_P, index=":")
             if self.pair_tag=='':
-                self.pair_tag = input_TS.replace('_TS.xyz','')
+                self.pair_tag = input_TS.replace('_TS.xyz','_')
             if frames_max is not None:
                 self.traj_R = self.traj_R[:frames_max]
                 self.traj_TS= self.traj_TS[:frames_max]
                 self.traj_P = self.traj_P[:frames_max]
         else:
             raise ValueError('No valid input R, TS, and P sets')
+        # Check TS sanity
+        good_frame_id = []
+        for n in range( len(self.traj_TS) ):
+            dist = self.traj_TS[n].get_all_distances(mic=True)
+            np.fill_diagonal(dist, 10)
+            if np.all(dist>0.5):
+                good_frame_id.append( n )
+        self.traj_R = [ self.traj_R[i] for i in good_frame_id]
+        self.traj_TS= [ self.traj_TS[i] for i in good_frame_id]
+        self.traj_P = [ self.traj_P[i] for i in good_frame_id]
+
 
     def pre_optimization(self, ase_calculator, FixAtomID=None):
         # To pre-optimized the structure before TS optimization. We can freeze TS active part and relax the relax so that they don't need to be optimized in TS opt.
@@ -152,7 +165,11 @@ class ts_searcher:
             pe_P = atoms_P.get_potential_energy()
             
             if FixAtomID is not None:
-                atoms.set_constraint( FixAtoms(indices=FixAtomID) )
+                ase_constraint = FixAtoms(indices=FixAtomID)
+                atoms.set_constraint( ase_constraint )
+                moveAtomID = [ i for i in range(len(atoms)) if i not in FixAtomID ]
+            else:
+                moveAtomID = [ i for i in range(len(atoms)) ]
             atoms.calc = ase_calculator
             
             # Single point energy
@@ -161,30 +178,60 @@ class ts_searcher:
             # Saddle point optimization be Sella
             elif refine_method in [1,'Sella']: 
                 dyn = Sella(atoms)  #constraints=cons, trajectory='test_emt.traj',
-                dyn.run( fmax=0.05, steps=500 )
+                dyn.run( fmax=0.02, steps=1000 )
                 pe_TS = atoms.get_potential_energy()
             # Use Dimer method implemented in ASE
             elif refine_method in [2,'Dimer']: 
-                d_control = DimerControl(initial_eigenmode_method='gauss', #displacement_method='vector',
-                                         dimer_separation=0.01,)# logfile='dimer.log')
+                mask = np.zeros( len(atoms) )
+                mask[moveAtomID] = 1
+                displacement = np.zeros( (len(atoms), 3) )
+                displacement[moveAtomID] = displacement[moveAtomID]+0.1
+
+                d_control = DimerControl(initial_eigenmode_method='displacement', # or 'gauss', 
+                                         displacement_method='vector', logfile=None,
+                                         mask=mask.tolist() )
+                                         #dimer_separation=0.01,)# 
                 d_atoms = MinModeAtoms(atoms, d_control)
-                with MinModeTranslate( d_atoms ) as opt: # trajectory='dimer.traj' , logfile='dimer.log'
+                d_atoms.displace(displacement_vector=displacement)
+
+                with MinModeTranslate( d_atoms, logfile=None ) as opt: # trajectory='dimer.traj' 
                     opt.run(fmax=0.05, steps=500 )
                 pe_TS = atoms.get_potential_energy()
+            # NEB via ASE
+            elif refine_method in [3,'NEB']: 
+                images = [ atoms_R.copy() ]*5
+                images[-1] = atoms.copy()
+                images += [ atoms_P.copy() ]*5
+                interpolate(images[:5], mic=True, apply_constraint=True ) # For R-TS only
+                interpolate(images[5:], mic=True, apply_constraint=True ) # For TS-P only
+
+                for image in images[1:-1]:
+                    image.calc = ase_calculator
+                    #if FixAtomID is not None:
+                    #    image.set_constraint( ase_constraint )
+                neb = NEB(images, allow_shared_calculator=True) # climb=True, method='improvedtangent'
+                dyn = FIRE(neb)
+                dyn.run(fmax=0.05, steps=1000)
+
+                energy = [ atoms.get_potential_energy() for atoms in images[1:-1] ]
+                i = np.argmax( energy )
+                pe_TS = energy[i]
+                atoms = images[i+1]
+                print( np.asarray(energy)-pe_R )
             else:
                 raise ValueError('refine_method is not supported')
                 
             if True: #(pe_R+pe_P)/2 + 2 > pe1:
                 atoms.calc = SinglePointCalculator(atoms, energy=pe_TS) # To avoid fake energy from the same calculator
-                self.final_frames.append( [n, pe_TS, pe_TS-pe_R, pe_TS-pe_P] )
+                self.final_frames.append( [n, pe_R, pe_TS, pe_P, 0.00000, pe_TS-pe_R, pe_P-pe_R] )
                 self.refined_traj_R.append( atoms_R )
                 self.refined_traj_TS.append( atoms )
                 self.refined_traj_P.append( atoms_P )
 
     def print_energies(self):
-        print('Index, TS, TS-R, TS-P')
+        print('Index, R, TS, P,  R_ref, TS-R, P-R')
         for f in self.final_frames:
-            print( f"{f[0]:<6} {f[1]:.3f} {f[2]:.3f} {f[3]:.3f} " )
+            print( f"{f[0]:<6}" + '  '.join([f"{e:.3f}" for e in f[1:] ]) )
 
     def save_refined_TS(self):
         write( 'refined_'+ self.pair_tag+'_R.xyz' , self.refined_traj_R  )
