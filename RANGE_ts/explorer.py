@@ -12,14 +12,14 @@ import os
 from pathlib import Path
 
 from ase.io import read, write
-from ase.optimize import BFGS, MDMin, FIRE
+from ase.optimize import BFGS, MDMin, FIRE, LBFGS
 from ase.io import read, write
 from ase.calculators.singlepoint import SinglePointCalculator
 from ase.constraints import FixedPlane, FixAtoms
 
 from ase.mep.dimer import DimerControl, MinModeAtoms, MinModeTranslate
 from ase.mep import NEB, SingleCalculatorNEB
-from ase.mep.neb import interpolate
+from ase.mep.neb import interpolate, idpp_interpolate
 
 from sella import Sella, Constraints
 
@@ -163,10 +163,14 @@ class ts_searcher:
             atoms_P = self.traj_P[n]
             pe_R = atoms_R.get_potential_energy()
             pe_P = atoms_P.get_potential_energy()
+            atoms_R.calc = SinglePointCalculator(atoms_R, energy=pe_R)
+            atoms_P.calc = SinglePointCalculator(atoms_P, energy=pe_P)
             
             if FixAtomID is not None:
                 ase_constraint = FixAtoms(indices=FixAtomID)
                 atoms.set_constraint( ase_constraint )
+                atoms_R.set_constraint( ase_constraint )
+                atoms_P.set_constraint( ase_constraint )
                 moveAtomID = [ i for i in range(len(atoms)) if i not in FixAtomID ]
             else:
                 moveAtomID = [ i for i in range(len(atoms)) ]
@@ -198,32 +202,40 @@ class ts_searcher:
                     opt.run(fmax=0.05, steps=500 )
                 pe_TS = atoms.get_potential_energy()
             # NEB via ASE
-            elif refine_method in [3,'NEB']: 
-                images = [ atoms_R.copy() ]*5
-                images[-1] = atoms.copy()
-                images += [ atoms_P.copy() ]*5
-                interpolate(images[:5], mic=True, apply_constraint=True ) # For R-TS only
-                interpolate(images[5:], mic=True, apply_constraint=True ) # For TS-P only
-
+            elif refine_method in [3,'NEB']:
+                insert_images = 3  # The inserted images between R and TS, and between TS and P. Total images length = insert_images*2 +1
+                R_images = [ atoms_R.copy() for _ in range(insert_images) ]
+                P_images = [ atoms_P.copy() for _ in range(insert_images) ]
+                images = R_images + [ atoms.copy() ] + P_images
+                #idpp_interpolate(images=images[:insert_images+1], mic=True)#, apply_constraint=True )  # For TS-P only
+                #idpp_interpolate(images=images[insert_images:], mic=True)#, apply_constraint=True )    # For For R-TS only
+                idpp_interpolate(images=images, mic=True, traj=None, log=None)  # For the entire trajectory
+                images[insert_images+1] = atoms.copy() # Add our TS guess
+                
                 for image in images[1:-1]:
                     image.calc = ase_calculator
-                    #if FixAtomID is not None:
-                    #    image.set_constraint( ase_constraint )
-                neb = NEB(images, allow_shared_calculator=True) # climb=True, method='improvedtangent'
-                dyn = FIRE(neb)
-                dyn.run(fmax=0.05, steps=1000)
+                    if FixAtomID is not None:
+                        image.set_constraint( ase_constraint )
+                # No CI for faster run
+                neb = NEB(images, allow_shared_calculator=True) # , method='improvedtangent'  climb=True
+                dyn = LBFGS(neb, trajectory=None, logfile=None)
+                dyn.run(fmax=0.1, steps=500)
+                # Then turn on CI for better result
+                neb = NEB(images, allow_shared_calculator=True, climb=True) # , method='improvedtangent'  
+                dyn = FIRE(neb, trajectory=None, logfile=None)
+                dyn.run(fmax=0.05, steps=500)
 
-                energy = [ atoms.get_potential_energy() for atoms in images[1:-1] ]
-                i = np.argmax( energy )
+                energy = [ atoms.get_potential_energy() for atoms in images[1:-1] ] # Energy of images between two endpoints
+                i = np.argmax( energy ) # The largest energy indicates the TS state
                 pe_TS = energy[i]
-                atoms = images[i+1]
+                atoms = images[i+1] # +1 since we used images[1:-1]
                 print( np.asarray(energy)-pe_R )
             else:
                 raise ValueError('refine_method is not supported')
                 
             if True: #(pe_R+pe_P)/2 + 2 > pe1:
                 atoms.calc = SinglePointCalculator(atoms, energy=pe_TS) # To avoid fake energy from the same calculator
-                self.final_frames.append( [n, pe_R, pe_TS, pe_P, 0.00000, pe_TS-pe_R, pe_P-pe_R] )
+                self.final_frames.append( [n, pe_R, pe_TS, pe_P, pe_TS-pe_R, pe_P-pe_R] )
                 self.refined_traj_R.append( atoms_R )
                 self.refined_traj_TS.append( atoms )
                 self.refined_traj_P.append( atoms_P )
