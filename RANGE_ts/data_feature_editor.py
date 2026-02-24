@@ -28,8 +28,13 @@ class Structure_feature:
         self.scalers = scalers
         self.cutoff_active_atoms = cutoff_active_atoms
         self.cutoff_graph_neighbor = cutoff_graph_neighbor
-        
-    # swap frames for input during trajectory loading. Always R, TS, (,TS Guess), P 
+
+
+    '''  ___________________________________________________________________________________________
+        | Preprocessing data has 3 steps: 1=load the raw input traj, 2=get traj info, 3=convert traj|
+        |_____________________ generation of a set of active traj __________________________________|
+    '''       
+    # ---------- Helper: swap frames for input during trajectory loading. Always R, TS, (,TS Guess), P --------- 
     def swap_frame(self, frames_old, f_old ):
         if len(frames_old)==3:
             frames_new = [ frames_old[2] , frames_old[1] , frames_old[0] ]
@@ -38,7 +43,7 @@ class Structure_feature:
         f_new = 'SwapRP-' + f_old
         return frames_new, f_new
         
-    # ---------- Step 1: load trajectories from a list of files ----------
+    # ---------- Step 1: load trajectories from a list of files or file lists----------
     def load_trajectories(self, file_list, if_rp_swap_included=False):
         """
         file_list = A list of trajectory file paths, or a list of list of traj file paths. 3 or 4 frames each item.
@@ -47,7 +52,7 @@ class Structure_feature:
             trajectories : list[tuple[Atoms, Atoms, Atoms, (Atoms)]]  (reactant, TS, product) per file
             file_names   : list[pathlib.Path]                same order as input
         """
-        print('Start loading trajectories')
+        print('Start loading trajectories... ')
         trajectories, file_names = [], []
         #energies = []
         
@@ -77,11 +82,13 @@ class Structure_feature:
                         trajectories.append(frames2)
                         file_names.append(f2)
                         
-        print('Finish loading trajectories')
+        print('Finish loading trajectories. ')
         self.trajectories =  trajectories   # All trajectories from file
         self.file_names = file_names        # The name of trajectories from file ( full path )
 
-    # ---------- For a 3-frame trajectory, find active atoms that changes from reactant to product, and their neighbors ----------
+
+
+    # ---------- Helper function: For a 3-frame trajectory, find active atoms that changes from reactant to product, and their neighbors ----------
     def compute_active_info(self, react: Atoms, prod: Atoms, move_thr):
         """
         Need to know, given react and prod, what are 
@@ -92,7 +99,7 @@ class Structure_feature:
         (1) The R and t to rotate structures, and translate 
         """
         # See what atoms moved
-        disp, disp_length = find_mic(prod.positions - react.positions, react.cell, pbc=True)   # displacement vector with MIC consideration.         
+        disp, disp_length = find_mic(prod.positions - react.positions, react.cell, pbc=True)   # displacement vector with MIC consideration.
         moved = disp_length > move_thr 
         # Find what atoms are considered (active)
         active = moved.copy() # True for active atoms
@@ -157,6 +164,8 @@ class Structure_feature:
         active_list, rotation_list, center_list, translation_list = [], [], [], []
         energy_list = []
         #displace_list = []
+        dd = []
+        print("Start generating Active list and Rotation/Translation info.. ")
         for traj in self.trajectories:
             reac, prod = traj[0], traj[-1]
             active, center, R, t, _ = self.compute_active_info(reac, prod, move_thr)
@@ -177,15 +186,23 @@ class Structure_feature:
                 e_traj.append( e )
             energy_list.append( e_traj )
 
-        print("Active list and Rotation/Translation info has been generated.")
+            dd.append( [len(active) , len(reac)] )
+
+        print("Finish generating Active list and Rotation/Translation info. ")
         self.active_list = active_list              # The active list for each trajectory
         self.rotation_list = rotation_list          # The Rotation matrix for each trajectory
         self.translation_list = translation_list    # The Translation matrix for each trajectory
         self.center_list = center_list              # The common center of the frames for each trajectory
         self.traj_energies = energy_list  # The list of energies in traj
         #self.displace_list = displace_list
-        
-    # ---------- Apply R and cog to another molecule ----------
+
+        with open('data_distribution.log','w') as f1:
+            for t in dd:
+                f1.write( f" {t[0]} {t[1]} \n" )
+        #exit()
+
+
+    # ---------- Helper: Apply R and cog to another molecule ----------
     def apply_R_and_t(self, mol: Atoms, R: np.ndarray, t: np.ndarray =[0,0,0]) -> Atoms:
         new = mol.copy()
         pos = new.positions
@@ -215,26 +232,17 @@ class Structure_feature:
         ref = frames[0].copy()
         ref_pos = ref.get_positions()
         unwrapped = [ref]
-        """
-        for prev_at, curr_at in zip(frames[:-1], frames[1:]):
-            delta = curr_at.positions - prev_at.positions
-            delta_mic, _ = find_mic(delta, cell, pbc)
-            new_pos = unwrapped[-1].positions + delta_mic
-            new_at = curr_at.copy()
-            new_at.positions = new_pos
-            unwrapped.append(new_at)
-        """
         for at in frames[1:]:
             delta_mic, _ = find_mic( at.positions - ref_pos, cell, pbc )
             at.positions = ref_pos + delta_mic 
-            unwrapped.append(at)
+            unwrapped.append( at.copy() )
         return unwrapped
             
     # ---------- Step 3: run R/t transformation and write if needed, to generate active trajectory ----------
     def generate_active_traj(self, output_data_path=None):
-        print('Start generating the active trajectories')
+        print('Start generating the active trajectories... ')
         active_trajectories = []
-        # Also need to know the scalars now
+        # Also need to know the scalars?
         global_scalars = None
         
         for traj, act, centr, R, t, name in zip(self.trajectories, self.active_list, self.center_list, self.rotation_list, self.translation_list, self.file_names):
@@ -279,10 +287,11 @@ class Structure_feature:
                 output_name = os.path.join( output_data_path, os.path.basename(output_name) )
                 write( output_name, traj) 
 
+
     
-    '''  _____________________________________________________________________________________________
+    '''  ____________________________________________________________________________________________
         | Preprocessing data is done up to here. Below are customized structure -> feature conversion|
-       |_____________________ generation represetations for ML _____________________________________|
+        |_____________________ generate GNN graph represetations ____________________________________|
     '''       
     # 0.1 Fix size by padding or truncating data from ASE atoms frame. Since we already checked longer active list at the begining, we only use cut(pad) here.
     def pad_or_truncate(self, input_frame):
@@ -314,17 +323,21 @@ class Structure_feature:
         # --- Atoms (active) to tensors ----
         pos1, Z, mask = self.pad_or_truncate(reac)
         pos2, _, _    = self.pad_or_truncate(prod)
-        mask = torch.tensor(mask, dtype=torch.bool)
+        mask = torch.tensor(mask, dtype=torch.bool) # real atom mask
         
         pos1_tensor = torch.tensor(pos1, dtype=torch.float)
         pos2_tensor = torch.tensor(pos2, dtype=torch.float)
-        Z = torch.tensor(Z[:,None], dtype=torch.float)
+        Z = torch.tensor(Z[:,None], dtype=torch.float)/5
         
         center = (pos1_tensor + pos2_tensor)*0.5
         
         # ---- node features ----
         disp = pos2_tensor - pos1_tensor  # Displacement vector for each atom (N,3)
         disp_length = torch.norm(disp, dim=1, keepdim=True)    # Displacement length (N,1)
+        mask_surf = (disp_length.squeeze(-1) > 0.05) # fixed atom mask: If atoms do not move in the surface, they are marked. Usually for surface neighbor atoms.
+        # Optionally normalize disp
+        disp = disp/self.cutoff_graph_neighbor  
+        disp_length = disp_length/self.cutoff_graph_neighbor
         
         pdist1 = torch.cdist(pos1_tensor[None], pos1_tensor[None], p=2).squeeze(0)
         pdist2 = torch.cdist(pos2_tensor[None], pos2_tensor[None], p=2).squeeze(0)
@@ -333,12 +346,7 @@ class Structure_feature:
         #cn_P = torch.exp(-((pdist2 / cn_cut) ** 2)).sum(dim=1, keepdim=True)
         #dCN  = cn_P - cn_R
         
-        # a shape of (Feature_size, X)
-        #x = torch.cat([ Z, center, center-pos1_tensor ], dim=1)
-        x = torch.cat([ Z, center, disp, disp_length ], dim=1)  # , cn_R, cn_P, dCN
-        
-        
-        # ---- graph edges: fully connected ≤ cutoff ----
+        # ---- edges features: fully connected ≤ cutoff ----
         # Real atoms, no dummy, and no self-pair
         valid_atom_mask = mask.unsqueeze(0) & mask.unsqueeze(1)
         N = valid_atom_mask.size(0)
@@ -347,7 +355,7 @@ class Structure_feature:
 
         edge_mask1 = pdist1 <= self.cutoff_graph_neighbor
         edge_mask2 = pdist2 <= self.cutoff_graph_neighbor
-        edge_mask = torch.logical_or(edge_mask1,edge_mask2) & valid_pair_mask # either bonded in R or P
+        edge_mask = torch.logical_or(edge_mask1,edge_mask2) & valid_pair_mask # either bonded in R or P, AND a real atom-pair
          
         edge_index = dense_to_sparse(edge_mask)[0]    # output dim should be (2,E)  
         
@@ -355,27 +363,41 @@ class Structure_feature:
         edge_attr2 = pdist2[edge_mask].unsqueeze(-1)    # output dim should be (E,1)
         edge_attr3 = edge_attr2 - edge_attr1    # Distance change from R to P. The output dim should be (E,1)
         
-        #edge_attr4 = (edge_attr2 + edge_attr1 )/2        
+        edge_attr3 = edge_attr3/self.cutoff_graph_neighbor
+        edge_attr4 = (edge_attr2 + edge_attr1 )/self.cutoff_graph_neighbor       
         #edge_attr4 = ( (edge_attr3 > 0).float() - (edge_attr3 < 0).float() ) * (torch.abs(edge_attr3) > 0.8*edge_attr4).float()
-        #edge_attr3 = edge_attr3/(edge_attr4+0.01)
+        #edge_attr3 = edge_attr3/(edge_attr4+1e-6)
 
         # ---------- bond forming / breaking by edge change label----------
         edge_change = torch.zeros_like(edge_mask)  # No change in bond
         edge_change[edge_mask1 & ~edge_mask2] = -0.5  # bond --> no bond
         edge_change[edge_mask2 & ~edge_mask1] =  0.5  # no bond --> bond
-        edge_attr4 = edge_change[edge_mask].unsqueeze(-1)
+        edge_attr5 = edge_change[edge_mask].unsqueeze(-1)
         #assert torch.all((edge_attr4 == -1) | (edge_attr4 == 0) | (edge_attr4 == 1))
-        
-        # Directional vector
-        #u1 = pos1_tensor[edge_index[0]] - pos1_tensor[edge_index[1]] # (E,3)
-        #u2 = pos2_tensor[edge_index[0]] - pos2_tensor[edge_index[1]]
-        #du1 = torch.norm(u1, dim=1, keepdim=True) + 1e-9
-        #du2 = torch.norm(u2, dim=1, keepdim=True) + 1e-9
-        #u1 = u1 / du1
-        #u2 = u2 / du2 
-        
+
+        row, col = edge_index[0] , edge_index[1]
+        # ---- Local reaction intensity ----
+        abs_dD = torch.abs(edge_attr3.squeeze(-1))  # (E,)
+        local_score = torch.zeros(N, device=abs_dD.device) # initialize node scores
+        # accumulate contributions, and then normalize it
+        local_score.index_add_(0, row, abs_dD)
+        local_score.index_add_(0, col, abs_dD)
+        local_score = local_score / (local_score.mean() + 1e-6)
+        local_score = local_score.unsqueeze(-1)  # Shape: (N,1)
+
+        u1 = pos1_tensor[row] - pos1_tensor[col]
+        u2 = pos2_tensor[row] - pos2_tensor[col]
+        u1 = u1/(torch.norm(u1, dim=1, keepdim=True) + 1e-9)
+        u2 = u2/(torch.norm(u2, dim=1, keepdim=True) + 1e-9)
+        du = u2 - u1
+
+        # ------- Final features:  Node x= a shape of (Feature_size, X), Edge=(E,?)
+        #x = torch.cat([ Z, center, center-pos1_tensor ], dim=1)
+        x = torch.cat([ Z, center, disp, disp_length, local_score ], dim=1)  # , cn_R, cn_P, dCN
+        x = x * mask.unsqueeze(-1) # Explicitly set zero for dummy rows
         #edge_attr = edge_attr3        
-        edge_attr = torch.cat([edge_attr3, edge_attr4 ], dim=1)   # (E,?) forming, breaking
+        edge_attr = torch.cat([ edge_attr3, edge_attr4, edge_attr5, du ], dim=1)
+        #print( ' ==> ', disp_length.cpu().numpy().flatten() , '\n', disp_length[mask].cpu().numpy().flatten() )
         
         # ---- TS information ----
         # For prediction, this is ignored. For training, this provides the target
@@ -385,6 +407,7 @@ class Structure_feature:
             target_tensor = pos3_tensor - pos1_tensor  # delta-learning target
         else:
             target_tensor = None
+        #print( target_tensor.cpu().numpy().flatten() )
             
         if ts_guess is not None:  
             pos4, _, _ = self.pad_or_truncate(ts_guess)
@@ -428,6 +451,7 @@ class Structure_feature:
                     edge_attr = edge_attr.float(),
                     y = target_tensor,
                     mask = mask,
+                    mask_move = mask_surf,
                     batch = batch,
                     # Energy
                     x_ener = x_ener,

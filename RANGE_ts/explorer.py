@@ -141,6 +141,7 @@ class ts_searcher:
         self.traj_R = [ self.traj_R[i] for i in good_frame_id]
         self.traj_TS= [ self.traj_TS[i] for i in good_frame_id]
         self.traj_P = [ self.traj_P[i] for i in good_frame_id]
+        print('Obtained {len(self.traj_TS)} TS structures. Tag: {self.pair_tag}')
 
 
     def pre_optimization(self, ase_calculator, FixAtomID=None):
@@ -151,11 +152,14 @@ class ts_searcher:
                 atoms.set_constraint( FixAtoms(indices=FixAtomID) )
             atoms.calc = ase_calculator
             dyn = BFGS(atoms, logfile=None )
-            dyn.run( fmax=0.05, steps=50 )
+            dyn.run( fmax=0.05, steps=500 )
             preopt_TS.append( atoms )
         self.traj_TS = preopt_TS
         
     def refine_TS(self, ase_calculator, refine_method, FixAtomID=None):
+        dir_ts = f'separated_refined_TS_by_method_{refine_method}'
+        os.makedirs(dir_ts, exist_ok=True)
+        
         self.refined_traj_R, self.refined_traj_TS, self.refined_traj_P  = [],[],[]
         self.final_frames = []
         for n,atoms in tqdm(enumerate(self.traj_TS), total=len(self.traj_TS), desc="Refine TS progress: "):
@@ -179,17 +183,17 @@ class ts_searcher:
             # Single point energy
             if refine_method in [0,'Singlepoint']: 
                 pe_TS = atoms.get_potential_energy()
-            # Saddle point optimization be Sella
+            # Saddle point optimization be Sella. Sella internally converts ASE constraints into its own format.
             elif refine_method in [1,'Sella']: 
                 dyn = Sella(atoms)  #constraints=cons, trajectory='test_emt.traj',
-                dyn.run( fmax=0.02, steps=1000 )
+                dyn.run( fmax=0.05, steps=300 )
                 pe_TS = atoms.get_potential_energy()
             # Use Dimer method implemented in ASE
             elif refine_method in [2,'Dimer']: 
                 mask = np.zeros( len(atoms) )
                 mask[moveAtomID] = 1
                 displacement = np.zeros( (len(atoms), 3) )
-                displacement[moveAtomID] = displacement[moveAtomID]+0.1
+                displacement[moveAtomID] = displacement[moveAtomID]+0.1 
 
                 d_control = DimerControl(initial_eigenmode_method='displacement', # or 'gauss', 
                                          displacement_method='vector', logfile=None,
@@ -197,7 +201,6 @@ class ts_searcher:
                                          #dimer_separation=0.01,)# 
                 d_atoms = MinModeAtoms(atoms, d_control)
                 d_atoms.displace(displacement_vector=displacement)
-
                 with MinModeTranslate( d_atoms, logfile=None ) as opt: # trajectory='dimer.traj' 
                     opt.run(fmax=0.05, steps=500 )
                 pe_TS = atoms.get_potential_energy()
@@ -207,46 +210,69 @@ class ts_searcher:
                 R_images = [ atoms_R.copy() for _ in range(insert_images) ]
                 P_images = [ atoms_P.copy() for _ in range(insert_images) ]
                 images = R_images + [ atoms.copy() ] + P_images
-                #idpp_interpolate(images=images[:insert_images+1], mic=True)#, apply_constraint=True )  # For TS-P only
-                #idpp_interpolate(images=images[insert_images:], mic=True)#, apply_constraint=True )    # For For R-TS only
-                idpp_interpolate(images=images, mic=True, traj=None, log=None)  # For the entire trajectory
-                images[insert_images+1] = atoms.copy() # Add our TS guess
-                
+                # Constraint setup
                 for image in images[1:-1]:
                     image.calc = ase_calculator
                     if FixAtomID is not None:
                         image.set_constraint( ase_constraint )
+                # Create intermediate images
+                idpp_interpolate(images=images[:insert_images+1], mic=True, traj=None, log=None)#, apply_constraint=True )  # For TS-P only
+                idpp_interpolate(images=images[insert_images:], mic=True, traj=None, log=None)#, apply_constraint=True )    # For R-TS only
+                #interpolate(images=images[insert_images:], mic=True, apply_constraint=True)
+                #interpolate(images=images[:insert_images+1], mic=True, apply_constraint=True)
+
                 # No CI for faster run
                 neb = NEB(images, allow_shared_calculator=True) # , method='improvedtangent'  climb=True
-                dyn = LBFGS(neb, trajectory=None, logfile=None)
-                dyn.run(fmax=0.1, steps=500)
+                dyn = FIRE(neb, trajectory=None, )#logfile=None)
+                dyn.run(fmax=0.1, steps=50)
+                # By this time, the structure should not show a very high energy. Otherwise, there might be something wrong
+                energy = [ atoms.get_potential_energy() for atoms in images[1:-1] ] 
+                if np.max(energy)-pe_R > 30:  # Not worthy to keep going because the energy is too high
+                    print( f'Aborting {n} because the pre-TSopt shows a high energy of {np.max(energy)-pe_R}' )
+                    continue
                 # Then turn on CI for better result
-                neb = NEB(images, allow_shared_calculator=True, climb=True) # , method='improvedtangent'  
-                dyn = FIRE(neb, trajectory=None, logfile=None)
-                dyn.run(fmax=0.05, steps=500)
+                neb = NEB(images, allow_shared_calculator=True, climb=True) # , method='improvedtangent' 
+                dyn = LBFGS(neb, trajectory=os.path.join(dir_ts,f'neb_traj_history_{n}.xyz') )#logfile=None )
+                converged = dyn.run(fmax=0.05, steps=200)
 
                 energy = [ atoms.get_potential_energy() for atoms in images[1:-1] ] # Energy of images between two endpoints
                 i = np.argmax( energy ) # The largest energy indicates the TS state
-                pe_TS = energy[i]
-                atoms = images[i+1] # +1 since we used images[1:-1]
-                print( np.asarray(energy)-pe_R )
+                pe_TS, atoms = energy[i], images[i+1]  # image+1 since we used images[1:-1]
+                print( 'Images energy: ', np.asarray(energy)-pe_R )
             else:
                 raise ValueError('refine_method is not supported')
                 
-            if True: #(pe_R+pe_P)/2 + 2 > pe1:
+            if True: #converged: #(pe_R+pe_P)/2 + 2 > pe1:
                 atoms.calc = SinglePointCalculator(atoms, energy=pe_TS) # To avoid fake energy from the same calculator
-                self.final_frames.append( [n, pe_R, pe_TS, pe_P, pe_TS-pe_R, pe_P-pe_R] )
+                output_name = os.path.join( dir_ts, f'path_{n}.xyz' ) 
+                if refine_method in [3,'NEB']:
+                    self.final_frames.append( [n, pe_R]+[e-pe_R for e in energy]+[pe_P-pe_R] )
+                    # Save to individual file
+                    output_traj = [atoms_R]
+                    for en,im in zip(energy,images[1:-1]):
+                        at = im.copy()
+                        at.calc = SinglePointCalculator(at, energy=en)
+                        output_traj.append( at )
+                    output_traj.append( atoms_P )
+                    write( output_name, output_traj )
+                else:
+                    self.final_frames.append( [n, pe_R, pe_TS-pe_R, pe_P-pe_R] )
+                    write( output_name, [atoms_R, atoms, atoms_P] )
                 self.refined_traj_R.append( atoms_R )
                 self.refined_traj_TS.append( atoms )
                 self.refined_traj_P.append( atoms_P )
-
-    def print_energies(self):
-        print('Index, R, TS, P,  R_ref, TS-R, P-R')
+                
+    def print_energies(self, file_name=None):
+        print('Index, R, TSs-R, P-R')
         for f in self.final_frames:
             print( f"{f[0]:<6}" + '  '.join([f"{e:.3f}" for e in f[1:] ]) )
+        if file_name is not None:
+            with open(file_name, 'w') as f1:
+                for f in self.final_frames:
+                    f1.write(f"{f[0]:<6}" + '  '.join([f"{e:.3f}" for e in f[1:] ]) +'\n' )
 
-    def save_refined_TS(self):
-        write( 'refined_'+ self.pair_tag+'_R.xyz' , self.refined_traj_R  )
-        write( 'refined_'+ self.pair_tag+'_TS.xyz', self.refined_traj_TS )
-        write( 'refined_'+ self.pair_tag+'_P.xyz' , self.refined_traj_P  )
+    def save_refined_TS(self, output_header='refined_'):
+        write( output_header + self.pair_tag+'_R.xyz' , self.refined_traj_R  )
+        write( output_header + self.pair_tag+'_TS.xyz', self.refined_traj_TS )
+        write( output_header + self.pair_tag+'_P.xyz' , self.refined_traj_P  )
 

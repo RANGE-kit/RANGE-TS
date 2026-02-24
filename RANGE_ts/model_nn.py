@@ -46,7 +46,7 @@ class mGNNLayer(MessagePassing):
 
 # ---------- model ----------
 class mGNN(nn.Module):
-    def __init__(self, node_in=8, edge_in=2, hidden=64, n_layer=3, max_feature_dim=64):
+    def __init__(self, node_in=9, edge_in=6, hidden=64, n_layer=3, max_feature_dim=64):
         super().__init__()
         self.embed = nn.Linear(node_in, hidden)  # Input layer
         self.layers = nn.ModuleList([mGNNLayer(hidden, edge_in, hidden) for _ in range(n_layer)])
@@ -59,6 +59,7 @@ class mGNN(nn.Module):
         for layer in self.layers:
             h = h + layer(h, edge_index, edge_attr)   # residual
         coord = self.out(h)                            # (N, 3)  (sparse)
+        coord = coord * data.mask_move.unsqueeze(-1)   # zero out non-moving atoms.
         # ---- reshape to dense (B, Nmax, 3) for masked loss ----
         coord, mask = to_dense_batch(coord, data.batch, max_num_nodes=self.nmax)
         mask = data.mask.reshape(mask.shape)
@@ -122,17 +123,20 @@ def masked_loss(ts_pred, mask, ener_pred, data, energy_ignored=True, lambda_clas
     # The target TS geometry term, no energy
     
     if ts_pred is not None:  # Fresh geometry prediction
-        tgt_dense, _ = to_dense_batch(data.y, data.batch, max_num_nodes=mask.size(1))         
+        mask_move_dense, _ = to_dense_batch( data.mask_move , data.batch, max_num_nodes=mask.size(1) ) # This is movable atoms' mask
+        effective_mask = mask & mask_move_dense # Consider only "real atoms" AND "movable atoms"
+
+        tgt_dense, _ = to_dense_batch(data.y, data.batch, max_num_nodes=mask.size(1)) 
         # What to compare for geometry
         delta_g = tgt_dense - ts_pred     
 
         # MAE
         mae_per_node = torch.mean(torch.abs(delta_g), dim=-1)  # (B,N)
-        mae_masked = (mae_per_node*mask).sum() / mask.sum()   # masked loss in this batch
+        mae_masked = (mae_per_node*effective_mask).sum() / effective_mask.sum().clamp(min=1)   # masked loss in this batch
     
         # RMSE
         mse_per_node = torch.mean(delta_g**2, dim=-1)  # (B,N)
-        mse_masked = (mse_per_node*mask).sum() / mask.sum()  
+        mse_masked = (mse_per_node*effective_mask).sum() / effective_mask.sum().clamp(min=1) 
         rmse_masked = torch.sqrt(mse_masked)
 
         # Displacement corrected, weighted RMSE:
@@ -141,7 +145,7 @@ def masked_loss(ts_pred, mask, ener_pred, data, energy_ignored=True, lambda_clas
         weights = disp_dense**2
         weights = weights / (weights.mean() + 1e-8)
         wmse_per_node = alpha_disp * weights * mse_per_node 
-        wmse_masked = (wmse_per_node*mask).sum() / mask.sum()  
+        wmse_masked = (wmse_per_node*effective_mask).sum() / effective_mask.sum().clamp(min=1) 
         wrmse_masked = torch.sqrt(wmse_masked)
 
         # Overlap penalty
