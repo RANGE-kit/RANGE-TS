@@ -32,7 +32,7 @@ print( 'Input args: ', args )
 
 """ --- data selection  -------- """
 
-structure_path = '../Converted_dataset/'
+structure_path = '../../Converted_dataset/'
 #structure_path = '/global/cfs/cdirs/m3269/difan/transition_state/RANGE-TS/Converted_dataset/'
 data_path1 = 'transition1x_TS/'  # about 10k
 data_path3 = 'oc20neb_TS_IndexCheckedForTS/' # about 600
@@ -42,9 +42,9 @@ input_xyz1 = sorted([ os.path.join(input_structure_path1,f) for f in os.listdir(
 input_xyz3 = sorted([ os.path.join(input_structure_path3,f) for f in os.listdir(input_structure_path3) if '.xyz' in f ])
 
 # Final input: pick one
-#input_xyz , name_tag = input_xyz1 , 'trans1x'
+input_xyz , name_tag = input_xyz1 , 'trans1x'
 #input_xyz , name_tag = input_xyz3 , 'oc20neb'
-input_xyz , name_tag = [ np.random.choice( input_xyz1, size=400, replace=False).tolist(), input_xyz3] , 'bothset'
+#input_xyz , name_tag = [ np.random.choice( input_xyz1, size=400, replace=False).tolist(), input_xyz3] , 'bothset'
 #input_xyz = input_xyz[:100]
 
 """
@@ -54,9 +54,9 @@ input_xyz, name_tag = sorted([ os.path.join(structure_path,f) for f in os.listdi
 """
 """ --- training  -------- """
 trainer = GNNtrainer(args, input_xyz , name_tag)
-trainer.batch_size = 64
+trainer.batch_size = 128
 trainer.prepare_data( if_rp_swap_included=True )
-trainer.prepare_model( mGNN, force_lr=1e-4, force_weight_decay=1e-4 ) # 1e-3,1e-4 for training, 1e-4,1e-3 for tuning
+trainer.prepare_model( mGNN, force_lr=1e-3, force_weight_decay=1e-4 ) # 1e-3,1e-4 for training, 1e-4,1e-3 for tuning
 trainer.train_model( patience_max=50 )
 trainer.test_model()
 
