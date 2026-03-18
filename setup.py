@@ -12,12 +12,12 @@ setup(
     version="1.0",
     author="Difan Zhang",
     author_email="zhangd2@ornl.gov",
-    description="RANGE-TS: a TS search using RANGE",
+    description="RANGE-TS: a TS search using RANGE and GNN",
     long_description=open("README.md", encoding="utf-8").read(),
     long_description_content_type=" ",
     url="https://github.com/RANGE-kit/RANGE-TS",
     packages=find_packages(),
-    python_requires=">=3.7",
+    python_requires=">=3.6",
     install_requires=[
         # "numpy>=1.20",
         # "scipy>=1.5",
@@ -25,8 +25,5 @@ setup(
     classifiers=[
         "Programming Language :: Python :: 3",
         "Operating System :: OS Independent",
-        "Intended Audience :: Science/Research",
-        "Topic :: Scientific/Engineering :: Chemistry",
-        "Topic :: Scientific/Engineering :: Materials Science",
     ],
 )

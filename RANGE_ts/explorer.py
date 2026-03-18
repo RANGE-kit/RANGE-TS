@@ -116,6 +116,7 @@ class ts_searcher:
         
 
     def load_predicted_TS(self, input_dict=None, input_R=None, input_TS=None, input_P=None, frames_max=None):
+        print('Start loading trajectory data...')
         if input_dict is not None:
             data = input_dict['all_data']
             self.traj_R, self.traj_TS, self.traj_P = data[0],data[1],data[2]
@@ -141,10 +142,11 @@ class ts_searcher:
         self.traj_R = [ self.traj_R[i] for i in good_frame_id]
         self.traj_TS= [ self.traj_TS[i] for i in good_frame_id]
         self.traj_P = [ self.traj_P[i] for i in good_frame_id]
-        print('Obtained {len(self.traj_TS)} TS structures. Tag: {self.pair_tag}')
+        print(f'Obtained {len(self.traj_TS)} TS structures. Tag: {self.pair_tag}')
 
 
-    def pre_optimization(self, ase_calculator, FixAtomID=None):
+    def pre_optimization(self, ase_calculator, FixAtomID=None, fmax=0.05, steps=50 ):
+        print('Start optional pre-optimization...')
         # To pre-optimized the structure before TS optimization. We can freeze TS active part and relax the relax so that they don't need to be optimized in TS opt.
         preopt_TS = []
         for n,atoms in tqdm(enumerate(self.traj_TS), total=len(self.traj_TS), desc="Pre-optimization progress: "):
@@ -152,11 +154,12 @@ class ts_searcher:
                 atoms.set_constraint( FixAtoms(indices=FixAtomID) )
             atoms.calc = ase_calculator
             dyn = BFGS(atoms, logfile=None )
-            dyn.run( fmax=0.05, steps=500 )
+            dyn.run( fmax=fmax, steps=steps )
             preopt_TS.append( atoms )
         self.traj_TS = preopt_TS
         
-    def refine_TS(self, ase_calculator, refine_method, FixAtomID=None):
+    def refine_TS(self, ase_calculator, refine_method, FixAtomID=None, fmax=0.05, steps=300 ,if_save_separated_trajectory=False ):
+        print('Start TS optimization to refine TS and get energy...')
         dir_ts = f'separated_refined_TS_by_method_{refine_method}'
         os.makedirs(dir_ts, exist_ok=True)
         
@@ -186,7 +189,7 @@ class ts_searcher:
             # Saddle point optimization be Sella. Sella internally converts ASE constraints into its own format.
             elif refine_method in [1,'Sella']: 
                 dyn = Sella(atoms)  #constraints=cons, trajectory='test_emt.traj',
-                dyn.run( fmax=0.05, steps=300 )
+                dyn.run( fmax=fmax, steps=steps )
                 pe_TS = atoms.get_potential_energy()
             # Use Dimer method implemented in ASE
             elif refine_method in [2,'Dimer']: 
@@ -202,7 +205,7 @@ class ts_searcher:
                 d_atoms = MinModeAtoms(atoms, d_control)
                 d_atoms.displace(displacement_vector=displacement)
                 with MinModeTranslate( d_atoms, logfile=None ) as opt: # trajectory='dimer.traj' 
-                    opt.run(fmax=0.05, steps=500 )
+                    opt.run(fmax=fmax, steps=steps )
                 pe_TS = atoms.get_potential_energy()
             # NEB via ASE
             elif refine_method in [3,'NEB']:
@@ -233,7 +236,7 @@ class ts_searcher:
                 # Then turn on CI for better result
                 neb = NEB(images, allow_shared_calculator=True, climb=True) # , method='improvedtangent' 
                 dyn = LBFGS(neb, trajectory=os.path.join(dir_ts,f'neb_traj_history_{n}.xyz') )#logfile=None )
-                converged = dyn.run(fmax=0.05, steps=200)
+                converged = dyn.run(fmax=fmax, steps=steps)
 
                 energy = [ atoms.get_potential_energy() for atoms in images[1:-1] ] # Energy of images between two endpoints
                 i = np.argmax( energy ) # The largest energy indicates the TS state
@@ -242,12 +245,20 @@ class ts_searcher:
             else:
                 raise ValueError('refine_method is not supported')
                 
-            if True: #converged: #(pe_R+pe_P)/2 + 2 > pe1:
-                atoms.calc = SinglePointCalculator(atoms, energy=pe_TS) # To avoid fake energy from the same calculator
+            atoms.calc = SinglePointCalculator(atoms, energy=pe_TS) # To avoid fake energy from the same calculator
+            self.refined_traj_R.append( atoms_R )
+            self.refined_traj_TS.append( atoms )
+            self.refined_traj_P.append( atoms_P )
+            
+            if refine_method in [3,'NEB']:
+                self.final_frames.append( [n, pe_R]+[e-pe_R for e in energy]+[pe_P-pe_R] )
+            else:
+                self.final_frames.append( [n, pe_R, pe_TS-pe_R, pe_P-pe_R] )
+                
+            # Save to individual file
+            if if_save_separated_trajectory: #converged: #(pe_R+pe_P)/2 + 2 > pe1:
                 output_name = os.path.join( dir_ts, f'path_{n}.xyz' ) 
                 if refine_method in [3,'NEB']:
-                    self.final_frames.append( [n, pe_R]+[e-pe_R for e in energy]+[pe_P-pe_R] )
-                    # Save to individual file
                     output_traj = [atoms_R]
                     for en,im in zip(energy,images[1:-1]):
                         at = im.copy()
@@ -256,11 +267,7 @@ class ts_searcher:
                     output_traj.append( atoms_P )
                     write( output_name, output_traj )
                 else:
-                    self.final_frames.append( [n, pe_R, pe_TS-pe_R, pe_P-pe_R] )
                     write( output_name, [atoms_R, atoms, atoms_P] )
-                self.refined_traj_R.append( atoms_R )
-                self.refined_traj_TS.append( atoms )
-                self.refined_traj_P.append( atoms_P )
                 
     def print_energies(self, file_name=None):
         print('Index, R, TSs-R, P-R')
