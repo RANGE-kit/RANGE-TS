@@ -5,7 +5,7 @@ Created on Mon Sep 22 09:57:00 2025
 @author: d2j
 """
 from RANGE_ts.model_trainer_predictor import GNNpredictor
-from RANGE_ts.model_nn import mGNN
+from RANGE_ts.model_nn import mGNN, AttnGNN
 from RANGE_ts.explorer import ts_searcher
 
 #import matplotlib.pyplot as plt
@@ -38,9 +38,9 @@ Use searcher to make R/P pairs
 Use predictor to get TS for each R/P pair
 Use searcher again to refine TS by calculations
 """
-# Make pairs
+# Make R/P pairs
 ts_search = ts_searcher()
-"""
+
 ts_search.make_rp_pairs( input1=args.state1, input2=args.state2, cutoff_input1=3.0, cutoff_input2=3.0, cutoff_displacement=2)
 
 # Predict TS
@@ -53,7 +53,7 @@ predictor.make_prediction( skip_output_write=False )
 # Refine TS
 ts_search.load_predicted_TS(predictor.data)
 exit()
-"""
+
 ts_search.load_predicted_TS(input_R='OUTPUT_group-valid-01-AND-group-valid-02_RP_all_data_R.xyz', 
                             input_TS='OUTPUT_group-valid-01-AND-group-valid-02_RP_all_data_TS.xyz', 
                             input_P='OUTPUT_group-valid-01-AND-group-valid-02_RP_all_data_P.xyz',

@@ -275,11 +275,10 @@ class GNNpredictor:
             self.data_splits = data_dict
             self.data_mode = 0
         elif mode == 'new':
-            self.data_splits = dict(all_data=data_file_list) # Create a dict all_data: data
-            if isinstance(data_file_list[0], str):
-                self.data_mode = 10
-            elif isinstance(data_file_list[0], list):
-                self.data_mode = 11
+            print('Loading new data for prediction...')
+            # The input data is a list of traj (ASE Atoms obj) pairs
+            self.data_splits = dict(all_data=data_dict) # Create a dict all_data: data
+            self.data_mode = 10
                 
         self.output_db_header = f"OUTPUT_{data_tag}_"
         if self.swap_rp == 0:
@@ -301,17 +300,15 @@ class GNNpredictor:
                 reac, ts_true, ts_guess, prod = input_traj
             else:
                 raise ValueError('Input trajectory length is not proper')
-        elif self.data_mode in (10, 11):
-            if self.data_mode == 10:
-                input_traj = read(str(data_input), index=":")
-            else:
-                input_traj = data_input[:]
+        elif self.data_mode == 10:
+            input_traj = data_input
             ts_true = None
             if len(input_traj) == 2:
                 reac, prod = input_traj
                 ts_guess = None
             elif len(input_traj) == 3:
                 reac, prod, ts_guess = input_traj
+                raise ValueError('Input pairs need: R and P, i.e. two end-point states')
         data_item = [reac, prod, ts_true, ts_guess]
         # energies
         energies = []
@@ -423,7 +420,7 @@ class GNNpredictor:
                         output_ener[1].append(ener_ts_true)
                         output_ener[2].append(ener_pred)
                         output_ener[3].append(ener_prod)
-                    elif self.data_mode in [10,11]:
+                    elif self.data_mode == 10:
                         output_ener[0].append(ener_reac)
                         output_ener[1].append(ener_pred)
                         output_ener[2].append(ener_prod)
@@ -452,7 +449,7 @@ class GNNpredictor:
                         output_traj[1].append(ts_true)
                         output_traj[2].append(ts_pred)
                         output_traj[3].append(prod)
-                    elif self.data_mode in [10,11]:
+                    elif self.data_mode == 10:
                         # Structure sanity check for overlapping atoms
                         if structure_check(ts_pred, active):
                             output_traj[0].append(reac)
@@ -504,7 +501,7 @@ class GNNpredictor:
                                 line = f"{n},{energy_difference[n]}"+"\n"
                                 f1.write( line )
                     
-            elif self.data_mode in [10,11]:
+            elif self.data_mode == 10:
                 print("Prediction completed...")
                 if not skip_output_write:
                     write( self.output_db_header+typ+'_R.xyz',  output_traj[0])
@@ -677,11 +674,13 @@ def merge_two_input(input1, input2, num1, num2):
     
     for inp,num in zip([input1, input2] , [num1, num2]):
         sample_size = np.sum([ len(v) for k,v in inp.items() ])
-        ratio = num1/sample_size
+        ratio = num/sample_size
 
+        print(f'Looking for {num} data out of {sample_size} data. Ratio: {ratio:.3f}')
         if ratio <1:
             for k,v in inp.items():
                 select_num = int(ratio*len(v))
+
                 if select_num<1:
                     select_num = 1
                     

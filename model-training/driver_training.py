@@ -47,7 +47,6 @@ input_xyz1 = get_trajectory_from_path( data_dir=data_info[name_tag1][0], split_p
 
 name_tag2 = 'oc20neb'
 input_xyz2 = get_trajectory_from_path( data_dir=data_info[name_tag2][0], split_path=data_info[name_tag2][1] )
-
 name_tag3 = 'bothset'
 input_xyz3 = merge_two_input(input_xyz1, input_xyz2, 600, 1e9)
 
@@ -59,10 +58,10 @@ trainer = GNNtrainer(args)
 trainer.prepare_data( input_xyz , name_tag, if_rp_swap_included=True) # , data_save_path=f'data_active_{name_tag}_traj' )
 if name_tag == 'bothset':
     print('Tuning a model...')
-    trainer.prepare_model( mGNN, lr_start=1e-4, weight_decay=1e-3 ) # 1e-3,1e-4(5e-5) for training, 1e-4,1e-3 for tuning
+    trainer.prepare_model( AttnGNN, lr_start=1e-4, weight_decay=1e-3 ) # 1e-4,1e-3 for tuning
 else:
     print('Training a model...')
-    trainer.prepare_model( mGNN, lr_start=5e-3, weight_decay=5e-5 ) # 1e-3,1e-4(5e-5) for training, 1e-4,1e-3 for tuning
-trainer.train_model( patience_max=20 )
+    trainer.prepare_model( AttnGNN, lr_start=5e-3, weight_decay=5e-5 ) # 1e-3,1e-4(5e-5) for training
+trainer.train_model( patience_max=20 , max_epochs=3000)
 #trainer.test_model()
 
