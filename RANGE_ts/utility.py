@@ -9,6 +9,7 @@ Created on Mon Sep 22 09:57:00 2025
 import numpy as np
 #import torch
 
+from ase import neighborlist as ngbls
 from ase.geometry import find_mic
 from ase.db import connect
 from ase.io import read, write
@@ -137,7 +138,6 @@ def select_atoms(atoms, ener, name, num):
         name_selected.append( name[n] )
     return atoms_selected, ener_selected, name_selected 
 
-
 def read_trajectory( traj_path, num ):
     print( 'Reading from: ', traj_path )
     if '.xyz'==traj_path[-4:]:
@@ -178,5 +178,114 @@ def read_trajectory( traj_path, num ):
     ener1 = np.asarray(ener1)
     return traj1, ener1, name1
 
+
+def detect_frozen_atoms(R, P, tol=0.2):
+    cell = R.get_cell()
+    pbc = R.get_pbc()
+    disp = P.get_positions() - R.get_positions()
+    disp_mic, _ = find_mic(disp, cell, pbc)
+    norm = np.linalg.norm(disp_mic, axis=1)
+    frozen_mask = norm < tol
+    if np.sum(frozen_mask) == 0:
+        frozen_mask[0] = True
+    return frozen_mask
+
+def unwrap_frame_with_frozen(atoms, frozen_mask, organics=None):
+    atoms.wrap()
+    cell = atoms.get_cell()
+    pbc = atoms.get_pbc()
+    pos = atoms.get_positions()
+    frozen_center = np.mean(pos[frozen_mask], axis=0)
+    new_pos = pos.copy()
+    for i in range(len(atoms)):
+        if not frozen_mask[i]:
+            vec = pos[i] - frozen_center
+            vec_mic, _ = find_mic(vec[np.newaxis, :], cell, pbc)
+            new_pos[i] = frozen_center + vec_mic[0]        
+    atoms.positions = new_pos
+    return atoms
+
+def reconnect_organics(atoms, frozen_mask, organics):
+    atoms = atoms.copy()
+    pos = atoms.get_positions()
+    cell = atoms.get_cell()
+    pbc = atoms.get_pbc()
+    symbols = atoms.get_chemical_symbols()
+
+    # Target atoms: organic and not frozen
+    target_mask = np.array([(s in organics) and (not frozen_mask[i]) for i, s in enumerate(symbols)])
+
+    if not np.any(target_mask):
+        return atoms
+    
+    cutoffs = [c * 1.01 for c in ngbls.natural_cutoffs(atoms) ]
+    ngb_list = ngbls.NeighborList( cutoffs, self_interaction=False, bothways=True)
+    ngb_list.update(atoms)
+
+    visited = np.zeros(len(atoms), dtype=bool)
+    new_pos = pos.copy()
+    
+    # Frozen slab center = global anchor
+    frozen_center = np.mean(pos[frozen_mask], axis=0)
+    for i in range(len(atoms)):
+        if not target_mask[i] or visited[i]:
+            continue
+        stack = [i]
+        visited[i] = True
+        # Anchor first atom of molecule
+        vec = pos[i] - frozen_center
+        vec_mic, _ = find_mic(vec[np.newaxis, :], cell, pbc)
+        new_pos[i] = frozen_center + vec_mic[0]
+
+        while stack:
+            a = stack.pop()
+            neigh, offsets = ngb_list.get_neighbors(a)
+            for j, offset in zip(neigh, offsets):
+                if not target_mask[j] or visited[j]:
+                    continue
+                # Place j relative to already placed atom a
+                vec = pos[j] + np.dot(offset, cell) - pos[a]
+                new_pos[j] = new_pos[a] + vec
+                visited[j] = True
+                stack.append(j)
+
+    atoms.set_positions(new_pos)
+    return atoms    
+
+def center_reaction(frames, frozen_mask, organics=None):
+    R, P = frames[0], frames[-1]
+    cell = R.get_cell()
+    pbc = R.get_pbc()
+    box_center = 0.5 * np.sum(cell, axis=0)
+    if organics is None:
+        mask = ~frozen_mask
+        Rpos = R.get_positions()[mask]
+        Ppos = P.get_positions()[mask]
+        disp = Ppos - Rpos
+        disp_mic, _ = find_mic(disp, cell, pbc)
+        midpoint = Rpos + 0.5 * disp_mic
+        reaction_center = np.mean(midpoint, axis=0)
+        pos_shift = box_center - reaction_center
+    else: # organics = ['C','H', etc...]
+        mask = [ c in organics for c in R.get_chemical_symbols() ]
+        mask = np.all([~frozen_mask, mask], axis=0)
+        Rpos = R.get_positions()[mask]
+        reaction_center = np.mean(Rpos, axis=0)
+        pos_shift = box_center - reaction_center
+    for atoms in frames:
+        atoms.set_positions(atoms.get_positions() + pos_shift)
+        atoms.wrap()
+    return frames
+
+def preprocess_trajectory(traj, organics=None):
+    frozen_mask = detect_frozen_atoms(traj[0], traj[-1], tol=0.2)
+    frames = [ reconnect_organics(atoms, frozen_mask, organics) for atoms in traj ]
+    frames = center_reaction(frames, frozen_mask, organics=organics)
+    frames = center_reaction(frames, frozen_mask)
+    traj = []
+    for atoms in frames:
+        atoms = unwrap_frame_with_frozen(atoms, frozen_mask)
+        traj.append( atoms.copy() )
+    return traj
 
 

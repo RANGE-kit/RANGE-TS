@@ -5,15 +5,20 @@ Created on Mon Sep 22 09:57:00 2025
 @author: d2j
 """
 from RANGE_ts.data_feature_editor import Structure_feature
-from RANGE_ts.model_nn import train_epoch, validate, split_data
 from RANGE_ts.utility import determine_model_name, structure_average, structure_difference, structure_check
 
 import matplotlib.pyplot as plt
 import numpy as np
-import pickle
+import pickle, json
 
 import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
 from torch_geometric.loader import DataLoader
+from torch_geometric.utils import to_dense_batch
+
+from sklearn.model_selection import train_test_split
 
 from ase.io import read, write
 
@@ -23,8 +28,11 @@ import os
 os.environ['KMP_DUPLICATE_LIB_OK'] = 'True'
 
 
+"""
+GNN training
+"""
 class GNNtrainer:
-    def __init__(self, args, data_file_list, data_tag):
+    def __init__(self, args ):
         self.args = args
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         # Settings from args
@@ -35,31 +43,31 @@ class GNNtrainer:
         self.cutoff_graph = args.cutoff_graph
         self.hp = {"hidden": self.hidden_layer_size, "n_layer": self.n_layer, "max_feature_dim": self.feature_size}
         self.force_model = args.force_model
-        # Data I/O
-        self.data_file_list = data_file_list
-        self.data_tag = data_tag + f'-f{self.feature_size}-Ra{self.cutoff_active}-noRPswapped'
-        # Model setting
-        self.lr_start = 1e-3
-        self.batch_size = 128
-        self.max_epochs = 800
-        self.weight_decay = 1e-5
+        
+        self.natural_cutoff_scale = 0
         
     # data pre-process and loader
-    def prepare_data(self, if_rp_swap_included=False):
+    def prepare_data(self, data_dict, data_tag, if_rp_swap_included=False, rep_frames_save_path=None, batch_size=128):
+        # Data I/O
+        self.data_dict = data_dict
+        self.data_tag = data_tag + f'-f{self.feature_size}-Ra{self.cutoff_active}-noRPswapped'
+        
         if if_rp_swap_included:
             self.data_tag = self.data_tag.replace('noRPswapped', 'AddRPswapped')
+            
         self.output_data_path = 'Saved_feature-' + self.data_tag + '.pkl'
+        
         # Initialize feature from scratch and save/update feature instance
         if not os.path.exists(self.output_data_path):
-            print('--> Initializing feature process...')
+            print('--> Initializing new feature process...')
             struct_feat = Structure_feature(
                 max_feature_dim=self.feature_size,
                 cutoff_active_atoms=self.cutoff_active,
-                cutoff_graph_neighbor=self.cutoff_graph
+                cutoff_graph_neighbor=self.cutoff_graph,
+                natural_cutoff_scale = self.natural_cutoff_scale,
             )
-            struct_feat.load_trajectories(self.data_file_list, if_rp_swap_included=if_rp_swap_included)
-            struct_feat.compute_feature_lists(move_thr=0.3)
-            struct_feat.generate_active_traj(output_data_path=None)
+            struct_feat.load_trajectories(self.data_dict, if_rp_swap_included=if_rp_swap_included)
+            struct_feat.generate_active_traj( move_thr=0.3, rep_frames_save_path=rep_frames_save_path, distribution_log='distribution-'+self.data_tag+'.log')
             struct_feat.generate_dataset_representation()
             # Write to file for re-use
             with open(self.output_data_path, "wb") as f1:
@@ -67,26 +75,36 @@ class GNNtrainer:
             # Assign for predictor later
             self.struct_feat = struct_feat
         else:
-            # Or load feature
-            print('--> loading feature process...')
+            # Or load feature from directory
+            print('--> loading exisiting feature...')
             with open(self.output_data_path, "rb") as f1:
                 struct_feat = pickle.load(f1)
             self.struct_feat = struct_feat
 
-        # Split data        
         input_data = struct_feat.trajectory_features
+        input_group = struct_feat.trajectory_group
         print(' Total data size: ', len(input_data))
-        data_splits = split_data(input_data, test_size=0.2, val_size=0.2, seed=42, input_format=self.data_file_list)
+        
+        data_splits = { k:[] for k in list(set(input_group)) }
+        for d,g in zip(input_data, input_group):
+            data_splits[g].append( d )
+
         # Deterministic val/test; speed up with pin_memory + workers
-        self.train_loader = DataLoader(data_splits['train_data'], batch_size=self.batch_size, shuffle=True,
+        self.train_loader = DataLoader(data_splits['train_data'], batch_size=batch_size, shuffle=True,
                                        pin_memory=True, num_workers=4, persistent_workers=True)
-        self.val_loader   = DataLoader(data_splits['val_data'],   batch_size=self.batch_size, shuffle=False,
+        self.val_loader   = DataLoader(data_splits['val_data'],   batch_size=batch_size, shuffle=False,
                                        pin_memory=True, num_workers=4, persistent_workers=True)          
-        self.test_loader  = DataLoader(data_splits['test_data'],  batch_size=self.batch_size, shuffle=False,
+        self.test_loader  = DataLoader(data_splits['test_data'],  batch_size=batch_size, shuffle=False,
                                        pin_memory=True, num_workers=4, persistent_workers=True)
+        # Know data size
+        data = input_data[0]
+        self.hp['node_in'] = data.x.shape[1]
+        self.hp['edge_in'] = data.edge_attr.shape[1]
+        
+        print('Finish data split and preparation.')
         
     # Model builder or loader
-    def prepare_model(self, nn_GNN, force_lr=None, force_weight_decay=None):
+    def prepare_model(self, nn_GNN, lr_start=1e-3, weight_decay=1e-4):
         model_pt_header = f"best_gnn-{self.data_tag}-Rg{self.cutoff_graph}-nsize{self.n_layer}-hsize{self.hidden_layer_size}"
         self.current_model_pt, self.model_pt = determine_model_name(model_pt_header, ignore_existing=False)
         self.best = 1e3
@@ -96,13 +114,13 @@ class GNNtrainer:
             self.model_pt = 'next-' + self.force_model
             self.best = 1e4
             print("--> Forced restart from master model")
-        # Build fresh or reload
+        # Build fresh training
         if self.current_model_pt is None:
             print("--> Initialize ML model...")
             self.start_epoch = 1
-            self.model = nn_GNN(**self.hp).to(self.device)
+            self.model = nn_GNN( **self.hp ).to(self.device)
             self.model = self.model.float()
-            self.opt = torch.optim.AdamW(self.model.parameters(), lr=self.lr_start, weight_decay=self.weight_decay)
+            self.opt = torch.optim.AdamW(self.model.parameters(), lr=lr_start, weight_decay=weight_decay)
             self.sched = torch.optim.lr_scheduler.ReduceLROnPlateau(self.opt, patience=8, factor=0.3, min_lr=1e-6)
         # Restart training
         else:
@@ -112,11 +130,8 @@ class GNNtrainer:
             self.model.load_state_dict(ckpt["model_state"])
             self.model = self.model.float()
             self.model.eval()
-            if force_lr is not None:
-                self.lr_start = force_lr
-            if force_weight_decay is not None:
-                self.weight_decay = force_weight_decay
-            self.opt = torch.optim.AdamW(self.model.parameters(), lr=self.lr_start, weight_decay=self.weight_decay)
+
+            self.opt = torch.optim.AdamW(self.model.parameters(), lr=lr_start, weight_decay=weight_decay)
             self.sched = torch.optim.lr_scheduler.ReduceLROnPlateau(self.opt, patience=8, factor=0.3, min_lr=1e-6)
             self.opt.load_state_dict(ckpt["optimizer_state"])
             self.sched.load_state_dict(ckpt["scheduler_state"])
@@ -134,19 +149,20 @@ class GNNtrainer:
         print(f" Total num of parameters: {total_num_para}")
         
     # train model
-    def train_model(self, patience_max=20, energy_ignored=True, if_plot_lr=False):
+    def train_model(self, patience_max=20, max_epochs=1000, energy_ignored=True, if_plot_lr=False):
         print( f'--> Start training using {self.device} ... Model will be saved to {self.model_pt}' )
         performance_track = []
         patience = 0
-        for epoch in range(self.start_epoch, self.max_epochs + 1):
+        print("train&val loss - MAE/RMSE/WRMSE(Å):")
+        for epoch in range(self.start_epoch, max_epochs + 1):
             tr_mae, tr_rmse, tr_wrmse = train_epoch(self.model, self.train_loader, self.opt, self.device, energy_ignored)
             vl_mae, vl_rmse, vl_wrmse = validate(self.model, self.val_loader, self.device, energy_ignored)
             target_loss = vl_rmse
             self.sched.step(target_loss)
             if epoch == self.start_epoch or epoch % 10 == 0:
-                print(f"Epoch {epoch:03d}\n"
-                      f"train&val MAE/RMSE/WRMSE(Å): {tr_mae:.5f}, {vl_mae:.5f}\n"
-                      f"{tr_rmse:.5f} {vl_rmse:.5f}\n"
+                print(f"Epoch {epoch:03d}: "
+                      f"{tr_mae:.5f}, {vl_mae:.5f} | "
+                      f"{tr_rmse:.5f} {vl_rmse:.5f} | "
                       f"{tr_wrmse:.5f} {vl_wrmse:.5f}")
             performance_track.append([epoch, tr_mae, vl_mae, tr_rmse, vl_rmse, tr_wrmse, vl_wrmse])
             if target_loss < self.best:
@@ -163,7 +179,7 @@ class GNNtrainer:
                     print('Early stop due to no improvement')
                     break
 
-        print("Best val MAE or RMSE (Å):", self.best)
+        print("Best val loss - MAE or RMSE (Å):", self.best)
         with open('lc-' + self.model_pt[:-3] + '.log', 'w') as f1:
             f1.write("epoch, train MAE (Å), val MAE (Å), train RMSE (Å), val RMSE (Å)\n")
             for t in performance_track:
@@ -185,6 +201,9 @@ class GNNtrainer:
         print(f"Test MAE/RMSE/WRMSE (Å): {test_mae:.5f} {test_rmse:.5f} {test_wrmse:.5f}")
 
 
+"""
+GNN prediction
+"""
 class GNNpredictor:
     def __init__(self, args):
         self.args = args
@@ -209,7 +228,7 @@ class GNNpredictor:
 
     # Load a trained model
     def load_model(self, nn_GNN):
-        print(f"Read ML model from {self.current_model_pt} ")
+        print(f"Reading GNN model from {self.current_model_pt} ")
         # Safe torch.load (weights_only may not exist)
         try:
             ckpt = torch.load(self.current_model_pt, map_location=self.device, weights_only=True)
@@ -250,18 +269,18 @@ class GNNpredictor:
 
         
     # Load the data to be computed
-    def load_data(self, data_file_list, data_tag, mode='dataset'):
-        if len(data_file_list) == 0:
-            raise ValueError("Input data has no valid point")
+    def load_data(self, data_dict, data_tag, mode='dataset'):
         if mode == 'dataset':
-            self.data_splits = split_data(data_file_list, test_size=0.2, val_size=0.2, seed=42, input_format=data_file_list)
+            print('Loading data with known ground truth...')
+            self.data_splits = data_dict
             self.data_mode = 0
         elif mode == 'new':
-            self.data_splits = dict(all_data=data_file_list)
+            self.data_splits = dict(all_data=data_file_list) # Create a dict all_data: data
             if isinstance(data_file_list[0], str):
                 self.data_mode = 10
             elif isinstance(data_file_list[0], list):
                 self.data_mode = 11
+                
         self.output_db_header = f"OUTPUT_{data_tag}_"
         if self.swap_rp == 0:
             self.output_db_header += "RP_"
@@ -274,7 +293,7 @@ class GNNpredictor:
     def read_a_single_data_item(self, data_input):
         # geometry
         if self.data_mode == 0:
-            input_traj = read(str(data_input), index=":")
+            input_traj = data_input
             if len(input_traj) == 3:
                 reac, ts_true, prod = input_traj
                 ts_guess = None
@@ -501,7 +520,180 @@ class GNNpredictor:
         with open(f'{self.output_db_header}_Model_Info.log','w') as f1:
             for line in self.log_file:
                 f1.write( line )
+
+
+
+"""
+Training parts
+"""
+# ---------- atom overlap penalty ----------
+def clash_penalty(pred, mask, min_sep=0.7, steepness=2):
+    B, N, _ = pred.shape
+    D = torch.cdist(pred, pred)  # (B,N,N)
+    pair_mask = mask.unsqueeze(1) & mask.unsqueeze(2)  # (B,N,N)
+    # Exclude self-interactions
+    eye = torch.eye(N, device=pred.device, dtype=torch.bool)
+    pair_mask = pair_mask & ~eye
+    pair_mask = pair_mask & torch.triu(torch.ones(N, N, device=pred.device, dtype=torch.bool), diagonal=1)
+    # Soft clash penalty
+    too_close = F.relu(min_sep - D)
+    penalty = (too_close ** steepness * pair_mask).sum()
+    norm = pair_mask.sum().clamp(min=1)  # Normalize
+    return penalty / norm
+
+
+# ---------- masked loss ----------
+def masked_loss(ts_pred, mask, ener_pred, data, energy_ignored=True, lambda_clash=0.01, alpha_disp=1, alpha_energy=1 ):
+    if ts_pred is not None:  # geometry branch
+        mask_move_dense, _ = to_dense_batch(data.mask_move, data.batch, max_num_nodes=mask.size(1)) # movable atoms' mask
+        effective_mask = mask & mask_move_dense  # Consider only "real atoms" AND "movable atoms"
+        tgt_dense, _ = to_dense_batch(data.y, data.batch, max_num_nodes=mask.size(1))
+
+        delta_g = tgt_dense - ts_pred
+        
+        # MAE
+        mae_per_node = torch.mean(torch.abs(delta_g), dim=-1)  # (B,N)
+        mae_masked = (mae_per_node * effective_mask).sum() / effective_mask.sum().clamp(min=1)  # masked loss in this batch
+        # RMSE
+        mse_per_node = torch.mean(delta_g**2, dim=-1)
+        mse_masked = (mse_per_node * effective_mask).sum() / effective_mask.sum().clamp(min=1)
+        rmse_masked = torch.sqrt(mse_masked)
+        # Displacement corrected, weighted RMSE:
+        disp_dense, _ = to_dense_batch(data.x[:, -1:], data.batch, max_num_nodes=mask.size(1))  # The displacement from reac to prod. Shape (B,Nmax,1)
+        disp_dense = disp_dense.squeeze(-1).detach()  # Shape from (B,N,1) to (B,N): disp of each node
+        weights = (disp_dense**2)
+        weights = weights / (weights.mean() + 1e-8)
+        wmse_per_node = alpha_disp * weights * mse_per_node
+        wmse_masked = (wmse_per_node * effective_mask).sum() / effective_mask.sum().clamp(min=1)
+        wrmse_masked = torch.sqrt(wmse_masked)
+
+        if lambda_clash > 0:
+            clash = clash_penalty(ts_pred, mask) * lambda_clash
+            mae_masked = mae_masked + clash
+            rmse_masked = rmse_masked + clash
+            wrmse_masked = wrmse_masked + clash
+
+        return mae_masked, rmse_masked, wrmse_masked
+    
+    # Energy term (for refining)
+    elif (ener_pred is not None) and (not energy_ignored):
+        delta_e = ener_pred - data.y_ener
+        E_mae = torch.mean(torch.abs(delta_e))
+        E_mse = torch.mean(delta_e**2)
+        E_rmse = torch.sqrt(E_mse)
+        mae_masked = E_mae * alpha_energy
+        rmse_masked = E_rmse * alpha_energy
+        wrmse_masked = E_rmse * alpha_energy
+        return mae_masked, rmse_masked, wrmse_masked
+    
+    else:
+        raise ValueError("Something is wrong (no geometry or energy loss term available).")
+
+
+# ---------- train / val ----------
+def train_epoch(model, loader, optimizer, device, energy_ignored=True):
+    model.train()
+    total_mae, total_rmse, total_wrmse = 0., 0., 0.
+    scaler = torch.cuda.amp.GradScaler(enabled=(device.type == 'cuda'))
+    for n, data in enumerate(loader):
+        data = data.to(device)
+        optimizer.zero_grad(set_to_none=True)
+        with torch.cuda.amp.autocast(enabled=(device.type == 'cuda')):
+            pred, mask, pred_ener = model(data)
+            loss_mae, loss_rmse, loss_wrmse = masked_loss(
+                pred, mask, pred_ener if not energy_ignored else None, data, energy_ignored=energy_ignored
+            )
+        scaler.scale(loss_rmse).backward()  # optimize RMSE 
+        nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+        scaler.step(optimizer); scaler.update()
+        total_mae += loss_mae.item()
+        total_rmse += loss_rmse.item()
+        total_wrmse += loss_wrmse.item()
+    return total_mae/len(loader), total_rmse/len(loader), total_wrmse/len(loader)
+
+def validate(model, loader, device, energy_ignored=True):
+    model.eval()
+    total_mae, total_rmse, total_wrmse = 0., 0., 0.
+    with torch.no_grad():
+        for data in loader:
+            data = data.to(device)
+            with torch.cuda.amp.autocast(enabled=(device.type == 'cuda')):
+                pred, mask, pred_ener = model(data)
+                loss_mae, loss_rmse, loss_wrmse = masked_loss(
+                    pred, mask, pred_ener if not energy_ignored else None, data, energy_ignored=energy_ignored
+                )
+            total_mae += loss_mae.item()
+            total_rmse += loss_rmse.item()
+            total_wrmse += loss_wrmse.item()
+    return total_mae/len(loader), total_rmse/len(loader), total_wrmse/len(loader)
+
+# ---------- split ----------
+def split_data(input_data_list, test_size=0.2, val_size=0.2, seed=42):
+    train_val, test = train_test_split(input_data_list, test_size=test_size, random_state=seed)
+    train, val = train_test_split(train_val, test_size=val_size/(1-test_size), random_state=seed)
+    output = dict(train_data=train, val_data=val, test_data=test)
+    return output
+    
+def get_trajectory_from_path(data_dir, split_path=None, data_num=None):
+    # Generate input data, format in dict, from a path of dataset
+    data_dir = sorted([ os.path.join(data_dir,d) for d in os.listdir(data_dir) if '.xyz' in d])
+    print(f"Found {len(data_dir)} trajectory files in the path.")
+    
+    if split_path is None:
+        print("Determining input data split by a random split...")
+        # No split info
+        output = split_data(data_dir)
+    else:
+        # Split input data by index
+        print("Determining input data split by json file...")
+        
+        # Open the json file of frame index
+        with open(split_path, 'r') as json_file:
+            data_split_index = json.load(json_file)
+        # Create lookup table
+        lookup = {} # a reverse lookup table: names --> their type
+        for k,d in data_split_index.items():
+              for names in d:
+                  lookup[names] = k
+        # Assign the right data to the right key
+        output = {k:[] for k in data_split_index }
+        for data in data_dir:
+            for k in lookup: 
+                if k in data:
+                    output[ lookup[k] ].append( data )
+                    break
+                    
+    print("Reading trajectory from input data...")
+    # Now make the dict of path into the dict of atoms
+    for k,v in output.items():
+        v = [ read(name, index=":") for name in v ]
+        output[k] = v 
                 
+    return output
+
+def merge_two_input(input1, input2, num1, num2):
+    print('Merging two input data sources...')
+    output = {k:[] for k in input1 }
+    
+    for inp,num in zip([input1, input2] , [num1, num2]):
+        sample_size = np.sum([ len(v) for k,v in inp.items() ])
+        ratio = num1/sample_size
+
+        if ratio <1:
+            for k,v in inp.items():
+                select_num = int(ratio*len(v))
+                if select_num<1:
+                    select_num = 1
+                    
+                ind = np.arange( len(v) ) 
+                selected_data = np.random.choice( ind, size=select_num, replace=False) #.tolist()
+                output[k] += [ v[d] for d in selected_data ]
+        else:
+            for k,v in inp.items():
+                output[k] += v
+    return output
+   
+         
 """
 Spare codes
 """
