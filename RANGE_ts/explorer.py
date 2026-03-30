@@ -157,8 +157,9 @@ class ts_searcher:
             dyn.run( fmax=fmax, steps=steps )
             preopt_TS.append( atoms )
         self.traj_TS = preopt_TS
+
         
-    def refine_TS(self, ase_calculator, refine_method, FixAtomID=None, fmax=0.05, steps=300 ,if_save_separated_trajectory=False ):
+    def refine_TS(self, ase_calculator, refine_method, FixAtomID=None, fmax=0.05, steps=300 ,if_save_separated_trajectory=False, skip_first_N_frames=False ):
         print('Start TS optimization to refine TS and get energy...')
         dir_ts = f'separated_refined_TS_by_method_{refine_method}'
         os.makedirs(dir_ts, exist_ok=True)
@@ -166,6 +167,12 @@ class ts_searcher:
         self.refined_traj_R, self.refined_traj_TS, self.refined_traj_P  = [],[],[]
         self.final_frames = []
         for n,atoms in tqdm(enumerate(self.traj_TS), total=len(self.traj_TS), desc="Refine TS progress: "):
+            output_name = os.path.join( dir_ts, f'path_{n}.xyz' )
+            if skip_first_N_frames:
+                if n<skip_first_N_frames:
+                    print(f"Skip {n} due to skip-N-frames setting is actived.")
+                    continue
+             
             atoms_R = self.traj_R[n]
             atoms_P = self.traj_P[n]
             pe_R = atoms_R.get_potential_energy()
@@ -209,6 +216,9 @@ class ts_searcher:
                 pe_TS = atoms.get_potential_energy()
             # NEB via ASE
             elif refine_method in [3,'NEB']:
+                neb_output_path = os.path.join(dir_ts,f'neb_traj_history_{n}.traj') 
+                print('Start from endpoints: ', pe_R, pe_P, pe_P-pe_R)
+                
                 insert_images = 3  # The inserted images between R and TS, and between TS and P. Total images length = insert_images*2 +1
                 R_images = [ atoms_R.copy() for _ in range(insert_images) ]
                 P_images = [ atoms_P.copy() for _ in range(insert_images) ]
@@ -219,29 +229,57 @@ class ts_searcher:
                     if FixAtomID is not None:
                         image.set_constraint( ase_constraint )
                 # Create intermediate images
-                idpp_interpolate(images=images[:insert_images+1], mic=True, traj=None, log=None)#, apply_constraint=True )  # For TS-P only
-                idpp_interpolate(images=images[insert_images:], mic=True, traj=None, log=None)#, apply_constraint=True )    # For R-TS only
-                #interpolate(images=images[insert_images:], mic=True, apply_constraint=True)
-                #interpolate(images=images[:insert_images+1], mic=True, apply_constraint=True)
+                #idpp_interpolate(images=images[:insert_images+1], mic=True, traj=None, log=None)#, apply_constraint=True )  # For TS-P only
+                #idpp_interpolate(images=images[insert_images:], mic=True, traj=None, log=None)#, apply_constraint=True )    # For R-TS only
+                interpolate(images=images[insert_images:], mic=True, apply_constraint=True)
+                interpolate(images=images[:insert_images+1], mic=True, apply_constraint=True)
+                
+                if os.path.exists(output_name) :
+                    print(f"Skip {n} because NEB trajectory output is found at {output_name}")
+                    continue
 
                 # No CI for faster run
                 neb = NEB(images, allow_shared_calculator=True) # , method='improvedtangent'  climb=True
-                dyn = FIRE(neb, trajectory=None, )#logfile=None)
+                dyn = FIRE(neb, trajectory=None, logfile=None)
                 dyn.run(fmax=0.1, steps=50)
                 # By this time, the structure should not show a very high energy. Otherwise, there might be something wrong
                 energy = [ atoms.get_potential_energy() for atoms in images[1:-1] ] 
-                if np.max(energy)-pe_R > 30:  # Not worthy to keep going because the energy is too high
+                if np.max(energy)-pe_R > 20:  # Not worthy to keep going because the energy is too high
                     print( f'Aborting {n} because the pre-TSopt shows a high energy of {np.max(energy)-pe_R}' )
                     continue
+                
+                # Continue with no CI
+                #neb = NEB(images, allow_shared_calculator=True) 
+                #dyn = FIRE(neb, trajectory=neb_output_path )
                 # Then turn on CI for better result
-                neb = NEB(images, allow_shared_calculator=True, climb=True) # , method='improvedtangent' 
-                dyn = LBFGS(neb, trajectory=os.path.join(dir_ts,f'neb_traj_history_{n}.xyz') )#logfile=None )
-                converged = dyn.run(fmax=fmax, steps=steps)
+                #neb = NEB(images, allow_shared_calculator=True, climb=True) # , method='improvedtangent' 
+                #dyn = LBFGS(neb, trajectory=neb_output_path )#logfile=None )
+                #converged = dyn.run(fmax=fmax, steps=steps)
+                
+                # A iterative way
+                steps_per_iteration = 30
+                iterations = int(steps/steps_per_iteration)
+                last_energy = 1e9
+                for n in range(iterations):
+                    neb = NEB(images, allow_shared_calculator=True) 
+                    dyn = FIRE(neb, trajectory=None , logfile=None ) # trajectory=neb_output_path 
+                    converged = dyn.run(fmax=fmax, steps=steps_per_iteration)
+                    if converged:
+                        break
+                    else:
+                        energy = [ atoms.get_potential_energy() for atoms in images[1:-1] ]
+                        e_max = np.max(energy)
+                        dE = abs( (e_max-last_energy)/(last_energy+1e-10) )
+                        print( 'Checking dE: ',dE )
+                        if dE < 1e-5:
+                            break
+                        else:
+                            last_energy = e_max
 
                 energy = [ atoms.get_potential_energy() for atoms in images[1:-1] ] # Energy of images between two endpoints
                 i = np.argmax( energy ) # The largest energy indicates the TS state
                 pe_TS, atoms = energy[i], images[i+1]  # image+1 since we used images[1:-1]
-                print( 'Images energy: ', np.asarray(energy)-pe_R )
+                print( 'E_R, Images energy, dE_PR: ', pe_R, np.asarray(energy)-pe_R, pe_P-pe_R )
             else:
                 raise ValueError('refine_method is not supported')
                 
@@ -257,7 +295,6 @@ class ts_searcher:
                 
             # Save to individual file
             if if_save_separated_trajectory: #converged: #(pe_R+pe_P)/2 + 2 > pe1:
-                output_name = os.path.join( dir_ts, f'path_{n}.xyz' ) 
                 if refine_method in [3,'NEB']:
                     output_traj = [atoms_R]
                     for en,im in zip(energy,images[1:-1]):
