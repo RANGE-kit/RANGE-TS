@@ -45,8 +45,8 @@ check_atom_displacement = [ ['Pt'], [], [], [] ]  # Use empty list for no-check
 | Cluster information should agree with generation setting  |
 ------------------------------------------------------------
 """
-xyz_path = '../xyz_structures/'
-comp1 = os.path.join(xyz_path, 'box32singlelayer-C3N4-surf-Pt4.xyz' )
+xyz_path = './'
+comp1 = os.path.join(xyz_path, 'box32singlelayer-C3N4-surf-Pt4.xyz' ) 
 
 #comp2 = os.path.join(xyz_path, 'C3H8.xyz')
 #input_molecules = [ comp1, comp2 ]
@@ -122,7 +122,7 @@ for nr, atoms in tqdm(enumerate(traj_input), total=len(traj_input), desc="Analyz
         if len(check_atom_displacement[n])>0:
             check_atoms_index = [ at.index for at in new_mol if at.symbol in check_atom_displacement[n] ]
             _ , disp_length = structure_difference(new_mol[check_atoms_index], molecule[check_atoms_index])
-            if np.max(disp_length) > 1.2:
+            if np.max(disp_length) > 0.8:
                 check_pass = False
                 break
                 
