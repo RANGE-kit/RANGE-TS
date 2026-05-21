@@ -1,0 +1,14 @@
+/pscratch/sd/z/zdf/state-pairing-flatPt4/pair_cutoff_3/map-1-1
+/pscratch/sd/z/zdf/state-pairing-flatPt4/pair_cutoff_3/map-1-2
+/pscratch/sd/z/zdf/state-pairing-flatPt4/pair_cutoff_3/map-2-2
+/pscratch/sd/z/zdf/state-pairing-flatPt4/pair_cutoff_3/map-2-3
+/pscratch/sd/z/zdf/state-pairing-flatPt4/pair_cutoff_3/map-3-3
+/pscratch/sd/z/zdf/state-pairing-flatPt4/pair_cutoff_3/map-3-4
+/pscratch/sd/z/zdf/state-pairing-flatPt4/pair_cutoff_3/map-4-4
+/pscratch/sd/z/zdf/state-pairing-pyrmPt4/pair_cutoff_3/map-1-1
+/pscratch/sd/z/zdf/state-pairing-pyrmPt4/pair_cutoff_3/map-1-2
+/pscratch/sd/z/zdf/state-pairing-pyrmPt4/pair_cutoff_3/map-2-2
+/pscratch/sd/z/zdf/state-pairing-pyrmPt4/pair_cutoff_3/map-2-3
+/pscratch/sd/z/zdf/state-pairing-pyrmPt4/pair_cutoff_3/map-3-3
+/pscratch/sd/z/zdf/state-pairing-pyrmPt4/pair_cutoff_3/map-3-4
+/pscratch/sd/z/zdf/state-pairing-pyrmPt4/pair_cutoff_3/map-4-4

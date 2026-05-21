@@ -241,7 +241,7 @@ class ts_searcher:
                 # No CI for faster run
                 neb = NEB(images, allow_shared_calculator=True) # , method='improvedtangent'  climb=True
                 dyn = FIRE(neb, trajectory=None, logfile=None)
-                dyn.run(fmax=0.1, steps=50)
+                dyn.run(fmax=0.1, steps=100)
                 # By this time, the structure should not show a very high energy. Otherwise, there might be something wrong
                 energy = [ atoms.get_potential_energy() for atoms in images[1:-1] ] 
                 if np.max(energy)-pe_R > 20:  # Not worthy to keep going because the energy is too high
@@ -257,21 +257,21 @@ class ts_searcher:
                 #converged = dyn.run(fmax=fmax, steps=steps)
                 
                 # A iterative way
-                steps_per_iteration = 30
+                steps_per_iteration = 50
                 iterations = int(steps/steps_per_iteration)
                 last_energy = 1e9
                 for n in range(iterations):
-                    neb = NEB(images, allow_shared_calculator=True) 
-                    dyn = FIRE(neb, trajectory=None , logfile=None ) # trajectory=neb_output_path 
-                    converged = dyn.run(fmax=fmax, steps=steps_per_iteration)
+                    neb = NEB( images, allow_shared_calculator=True, climb=True ) 
+                    dyn = FIRE( neb, trajectory=None , logfile=None ) # trajectory=neb_output_path 
+                    converged = dyn.run( fmax=fmax, steps=steps_per_iteration )
                     if converged:
                         break
                     else:
                         energy = [ atoms.get_potential_energy() for atoms in images[1:-1] ]
                         e_max = np.max(energy)
-                        dE = abs( (e_max-last_energy)/(last_energy+1e-10) )
+                        dE = abs( (e_max-last_energy)/(last_energy+1e-12) )
                         print( 'Checking dE: ',dE )
-                        if dE < 1e-5:
+                        if dE < 5e-6:
                             break
                         else:
                             last_energy = e_max
