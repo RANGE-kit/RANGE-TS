@@ -1,5 +1,5 @@
 11
-Properties=species:S:1:pos:R:3:move_mask:L:1 energy=-57.15601956505904 pbc="F F F"
+Lattice="21.404922 0.0 0.0 0.0 24.706836 0.0 0.0 0.0 30.27529" Properties=species:S:1:pos:R:3:move_mask:L:1 energy=-57.15602252763806 pbc="T T T"
 C        1.27221822       0.27933915       0.00001134  T
 C        0.00000675      -0.56477962      -0.00000391  T
 C       -1.27222190       0.27931456      -0.00000479  T
