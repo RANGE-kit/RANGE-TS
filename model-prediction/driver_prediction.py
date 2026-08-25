@@ -40,14 +40,14 @@ data_info = {'trans1x': [os.path.join(root_path,'transition1x_TS/'),
              }
 
 # Final input: pick one
-name_tag = 'trans1x'
+#name_tag = 'trans1x'
 #name_tag = 'oc20neb'
-#name_tag = 'colinb97'
+name_tag = 'colinb97'
 input_xyz = get_trajectory_from_path( data_dir=data_info[name_tag][0], split_path=data_info[name_tag][1] )
 
 """ --- Prediction  -------- """
 predictor = GNNpredictor(args)
-predictor.load_model( mGNN )
+predictor.load_model( AttnGNN )
 predictor.load_data( input_xyz , name_tag,  mode='dataset')  # mode='dataset' or 'new'
 predictor.make_prediction( skip_output_write=True )
 #predictor.save_log()

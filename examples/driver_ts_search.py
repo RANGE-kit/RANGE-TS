@@ -27,13 +27,13 @@ parser.add_argument('--swap_rp', type=str, help='if swap R and P position during
 parser.add_argument('--state1', type=str, help='state 1 trajectory path', default='state1.db')
 parser.add_argument('--state2', type=str, help='state 2 trajectory path', default='state2.db')
 
-parser.add_argument('--pair_R',  type=str, help='Paired R',  default='OUTPUT_R.xyz')
-parser.add_argument('--pair_TS', type=str, help='Paired TS', default='OUTPUT_TS.xyz')
-parser.add_argument('--pair_P',  type=str, help='Paired P',  default='OUTPUT_P.xyz')
+parser.add_argument('--pair_R',  type=str, help='Paired R',  default='R.xyz')
+parser.add_argument('--pair_TS', type=str, help='Paired TS', default='TS.xyz')
+parser.add_argument('--pair_P',  type=str, help='Paired P',  default='P.xyz')
 
 args = parser.parse_args()
 
-args.model = "/global/homes/z/zdf/software/RANGE-TS/model-training/models-attnGNN/next-master_model.pt"
+args.model = "/global/homes/z/zdf/software/RANGE-TS/model-training/next-master_model.pt"
 #args = parser.parse_args( ['--model', model, '--state1', 'R.xyz', '--state2', 'P.xyz' ] )
 print( args )
 
@@ -47,21 +47,21 @@ Use searcher again to refine TS by calculations
 ts_search = ts_searcher()
 
 # Use cutoff_input to limit the range structures. Use cutoff_displacement to control the pairing limit
-#ts_search.make_rp_pairs( input1=args.state1, input2=args.state2, cutoff_input1=2.0, cutoff_input2=2.0, cutoff_displacement=3)
+ts_search.make_rp_pairs( input1=args.state1, input2=args.state2, cutoff_input1=2.0, cutoff_input2=2.0, cutoff_displacement=3)
 
 """ ---- Step 2: Predict TS ---- """
-#predictor = GNNpredictor(args)
-#predictor.load_model(AttnGNN)
-#predictor.load_data( ts_search.pairs , ts_search.pair_tag, mode='new')  
-#predictor.make_prediction( skip_output_write=False )
-#predictor.save_log()
+predictor = GNNpredictor(args)
+predictor.load_model(AttnGNN)
+predictor.load_data( ts_search.pairs , ts_search.pair_tag, mode='new')  
+predictor.make_prediction( skip_output_write=False )
+predictor.save_log()
 #exit()
 
 """ ---- Step 3 if needed: Refine TS ---- """
 # Load the structure back into the search module
-#ts_search.load_predicted_TS(predictor.data)
+ts_search.load_predicted_TS(predictor.data)
 # Or, if we already have the R, TS, P info, we can load directly
-ts_search.load_predicted_TS(input_R=args.pair_R , input_TS=args.pair_TS , input_P=args.pair_P )
+#ts_search.load_predicted_TS(input_R=args.pair_R , input_TS=args.pair_TS , input_P=args.pair_P )
 
 model_path = '/global/homes/z/zdf/software/mace-mh-1.model'
 ase_calculator = mace_mp(model=model_path, dispersion=True, default_dtype="float64", device='cuda', head='omat_pbe')
@@ -74,8 +74,9 @@ ase_calculator = mace_mp(model=model_path, dispersion=True, default_dtype="float
 
 # For TS opt using calculator, there are several refine_method:
 # 0 = single point energy ; 1 = Sella module ; 2 = Dimer method via ASE ; 3 = NEB via ASE
-#FrozenAtoms = [ at.index for at in ts_search.traj_TS[0] if at.symbol in ['N','Pt'] or at.index<Pt_min ]
-ts_search.refine_TS( ase_calculator, refine_method=3, fmax=0.05, steps=500, if_save_separated_trajectory=True ) #FixAtomID=FrozenAtoms,
+#substrate_natoms = 172
+#FrozenAtoms = [ at.index for at in ts_search.traj_TS[0] if at.index < substrate_natoms ] # at.symbol in ['N','Pt'] or at.index<Pt_min ]
+ts_search.refine_TS( ase_calculator, refine_method=3, fmax=0.02, steps=1000, if_save_separated_trajectory=True )#, skip_first_N_frames=1615 )
 
 # Save some results
 ts_search.save_refined_TS()
