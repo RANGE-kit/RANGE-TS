@@ -64,7 +64,7 @@ cluster = cluster_model(input_molecules, input_num_of_molecules,
 cluster_template, cluster_boundary, cluster_conversion_rule = cluster.generate_bounds()
 
 # Constraint
-ase_constraint = FixAtoms( indices=[at.index for at in cluster.system_atoms if at.symbol <168 ] )
+ase_constraint = FixAtoms( indices=[at.index for at in cluster.system_atoms if at.index <168 ] )
 
 print( "Step 2: Setting calculator" )
 # Set the way to compute energy
