@@ -98,7 +98,11 @@ class GNNtrainer:
                                        pin_memory=True, num_workers=4, persistent_workers=True)
         # Know data size
         data = input_data[0]
-        self.hp['node_in'] = data.x.shape[1]
+        ##self.hp['node_in'] = data.x.shape[1]
+        element_dim = 16
+        self.hp['element_dim'] = element_dim
+        self.hp['num_elements'] = 119
+        self.hp['node_in'] = data.x.shape[1] + element_dim        
         self.hp['edge_in'] = data.edge_attr.shape[1]
         
         print('Finish data split and preparation.')
@@ -197,8 +201,15 @@ class GNNtrainer:
             plt.show()
 
     def test_model(self):
-        test_mae, test_rmse, test_wrmse = validate(self.model, self.test_loader, self.device)
-        print(f"Test MAE/RMSE/WRMSE (Å): {test_mae:.5f} {test_rmse:.5f} {test_wrmse:.5f}")
+        ckpt = torch.load(self.model_pt, map_location=self.device)
+        self.model.load_state_dict(ckpt["model_state"])
+        self.model.to(self.device)
+        self.model.eval()
+
+        test_mae, test_rmse, test_wrmse = validate( self.model, self.test_loader, self.device, )
+
+        print(f"Test MAE/RMSE/WRMSE (Å): "+ f"{test_mae:.5f} {test_rmse:.5f} {test_wrmse:.5f}")
+
 
 
 """
@@ -290,7 +301,6 @@ class GNNpredictor:
 
 
     def read_a_single_data_item(self, data_input):
-        # geometry
         if self.data_mode == 0:
             input_traj = data_input
             if len(input_traj) == 3:
@@ -299,31 +309,44 @@ class GNNpredictor:
             elif len(input_traj) == 4:
                 reac, ts_true, ts_guess, prod = input_traj
             else:
-                raise ValueError('Input trajectory length is not proper')
+                raise ValueError( f"Dataset-mode trajectory must contain 3 or 4 frames; "+f"received {len(input_traj)}.")
         elif self.data_mode == 10:
             input_traj = data_input
             ts_true = None
+            # Expected new-data input:# [reac, prod] or [reac, prod, ts_guess]
             if len(input_traj) == 2:
                 reac, prod = input_traj
                 ts_guess = None
             elif len(input_traj) == 3:
                 reac, prod, ts_guess = input_traj
-                raise ValueError('Input pairs need: R and P, i.e. two end-point states')
+            else:
+                raise ValueError(
+                    f"New-data input must contain [reactant, product] or "
+                    f"[reactant, product, ts_guess]; received {len(input_traj)} "
+                    f"items of type {[type(x).__name__ for x in input_traj]}."
+                )
+        else:
+            raise ValueError(f"Unsupported data mode: {self.data_mode}")
+
         data_item = [reac, prod, ts_true, ts_guess]
-        # energies
         energies = []
         for atoms in data_item:
+            if atoms is None:
+                energies.append(None)
+                continue
             try:
-                e = float(atoms.get_potential_energy())
+                energies.append(float(atoms.get_potential_energy()))
             except Exception:
-                e = None
-            energies.append(e)
+                energies.append(None)
         return data_item + energies
 
 
+
     # Define how to get the TS based on RP mode
-    def predict_ts(self, data_item):
-        if self.swap_rp == 0:
+    def predict_ts(self, data_item, interpolation=False):
+        if interpolation:
+            predicted_ts, predicted_ener, active = self.compute_ts(data_item, -1)
+        elif self.swap_rp == 0:
             predicted_ts, predicted_ener, active = self.compute_ts(data_item, 0)
         elif self.swap_rp == 1:
             predicted_ts, predicted_ener, active = self.compute_ts(data_item, 1)
@@ -337,10 +360,11 @@ class GNNpredictor:
             
     # Compute one TS based on input structure
     def compute_ts(self, data_item, RP_order ):
-        if RP_order==0:
+        if RP_order==0 or RP_order==-1:
             reac, prod, ts_true, ts_guess, ener_reac, ener_prod, ener_ts_true, ener_ts_guess = data_item
         elif RP_order==1:
             prod, reac, ts_true, ts_guess, ener_prod, ener_reac, ener_ts_true, ener_ts_guess = data_item
+            
         # The interpolated position between reac and prod
         disp, _ = structure_difference(prod, reac) 
         interpolated_pos = reac.get_positions() + disp/2
@@ -348,6 +372,15 @@ class GNNpredictor:
         # Data preparation to graph feature
         data, active_R, active_P, active_TS_guess, active, center, R, t = self.struct_feat.generate_single_representation( reac, prod, ts_guess, ener_reac, ener_prod, ener_ts_guess )            
         n_real = int(data.mask.sum())     # remove padding → (n_real, 3)
+        
+        # If only interpolate
+        if RP_order==-1:
+            ts_pred = reac.copy() 
+            ts_pred.positions = interpolated_pos # The center point (interpolation of reac/prod)
+            ts_energy = None
+            #print('Interpolated')
+            return ts_pred, ts_energy, active
+        
         # The forward pass of ML
         with torch.no_grad():
             d = data.to(self.device)
@@ -357,22 +390,17 @@ class GNNpredictor:
             else:
                 pred_pos = None
                 
-        if pred_pos is not None:  # TS geometry prediction to generate TS guess
-            if ts_guess is None:  # Make the TS structure without guess
-                active_ts = active_R.copy()
-                active_ts.positions = pred_pos + active_R.positions #+ active_prod.positions)/2    # The real coord of active TS 
-                active_ts = self.struct_feat.reverse_R_and_t(active_ts, R, t)  # Reverse the preprocess for TS structure
-                #  Write TS back in ASE
-                ts_pred = reac.copy()    # The original structure system
-                #ts_pred.positions = interpolated_pos # The center point (interpolation of reac/prod)
-                ts_pred.positions[active] = active_ts.get_positions()   # Update active atom coord
-            else:  # Make the TS structure with guess
-                active_ts = active_TS_guess.copy()
-                active_ts.positions = pred_pos + active_TS_guess.positions
-                active_ts = self.struct_feat.reverse_R_and_t(active_ts, R, t)    
-                ts_pred = ts_guess.copy()
-                ts_pred.positions[active] = active_ts.get_positions()  
+        if pred_pos is not None:
+            active_mid_pos = 0.5 * ( active_R.get_positions() + active_P.get_positions() )
+
+            active_ts = active_R.copy()
+            active_ts.positions = active_mid_pos + pred_pos
+            active_ts = self.struct_feat.reverse_R_and_t(active_ts, R, t)
+
+            ts_pred = reac.copy()
+            ts_pred.positions[active] = active_ts.get_positions()
             ts_energy = None
+
         elif pred_ener is not None: # Energy
             ts_energy = pred_ener + (ener_prod + ener_reac)/2
             ts_pred = None
@@ -382,8 +410,10 @@ class GNNpredictor:
         return ts_pred, ts_energy, active
     
     # Predict driver
-    def make_prediction(self, skip_output_write=True):
+    def make_prediction(self, skip_output_write=True, simple_interpolation=False):
         print("Start TS prediction...")
+        if simple_interpolation:
+            print('Interpolation is forced. Results are just middle point of R and P.')
         all_outputs = {}
         for typ, data in self.data_splits.items():
             print('\nWork on data: ', typ)
@@ -396,7 +426,9 @@ class GNNpredictor:
             for n, f in tqdm(enumerate(data), total=len(data), desc="Progress: "):
                 data_item = self.read_a_single_data_item(f)
                 
-                if self.current_model_pts is None: # A single model
+                if simple_interpolation:
+                    ts_pred, ener_pred, active = self.predict_ts( data_item, interpolation=True ) 
+                elif self.current_model_pts is None: # A single model
                     ts_pred, ener_pred, active = self.predict_ts( data_item ) 
                 else: # Many models: average of predictions
                     ts_preds, ener_preds = [],[]
@@ -429,26 +461,30 @@ class GNNpredictor:
                 if ts_pred is not None:       
                     ts_pred.wrap()
                     if self.data_mode == 0:       
-                        ts_true.wrap()            
-                        # If we want to check only the active atoms
-                        ts_true = ts_true[active]
-                        ts_pred = ts_pred[active]
-                        # MAE or RMSE
-                        pos_diff, _ = structure_difference(ts_pred, ts_true)
-                        error_mae  = np.mean( np.abs(pos_diff) ) 
-                        error_rmse = np.sqrt( np.mean( (pos_diff)**2 ) ) 
-                        total_mae.append( error_mae )
-                        total_rmse.append( error_rmse )
-                        # D-MAE
-                        dists_ts = ts_pred.get_all_distances(mic=True)
-                        dists_ts_ref = ts_true.get_all_distances(mic=True)
-                        error_dmae = np.mean( np.abs(dists_ts - dists_ts_ref) )
-                        total_dmae.append( error_dmae )
-                        # Record structures
-                        output_traj[0].append(reac)
-                        output_traj[1].append(ts_true)
-                        output_traj[2].append(ts_pred)
-                        output_traj[3].append(prod)
+                        # Keep full structures for output writing.
+                        ts_true_full = ts_true.copy()
+                        ts_pred_full = ts_pred.copy()
+                        ts_true_full.wrap()
+                        ts_pred_full.wrap()
+                        # Use active atoms only for evaluation metrics.
+                        ts_true_active = ts_true_full[active]
+                        ts_pred_active = ts_pred_full[active]
+                        # Coordinate MAE/RMSE over active atoms.
+                        pos_diff, _ = structure_difference(ts_pred_active, ts_true_active)
+                        error_mae = np.mean(np.abs(pos_diff))
+                        error_rmse = np.sqrt(np.mean(pos_diff ** 2))
+                        total_mae.append(error_mae)
+                        total_rmse.append(error_rmse)
+                        # Pair-distance MAE over active atoms.
+                        dists_pred = ts_pred_active.get_all_distances(mic=True)
+                        dists_true = ts_true_active.get_all_distances(mic=True)
+                        error_dmae = np.mean(np.abs(dists_pred - dists_true))
+                        total_dmae.append(error_dmae)
+                        # Save full-system structures, all with the same atom count/order.
+                        output_traj[0].append(reac.copy())
+                        output_traj[1].append(ts_true_full)
+                        output_traj[2].append(ts_pred_full)
+                        output_traj[3].append(prod.copy())
                     elif self.data_mode == 10:
                         # Structure sanity check for overlapping atoms
                         if structure_check(ts_pred, active):
@@ -538,12 +574,43 @@ def clash_penalty(pred, mask, min_sep=0.7, steepness=2):
     norm = pair_mask.sum().clamp(min=1)  # Normalize
     return penalty / norm
 
+def ts_edge_distance_rmse(ts_pred_dense, data):
+    """
+    Compare predicted and true TS pair distances over graph edges.
+
+    ts_pred_dense: (B, Nmax, 3), predicted TS residual from midpoint.
+    data.y:        (B*Nmax, 3), true TS residual from midpoint.
+    """
+    # Flatten because all graphs are currently padded to Nmax nodes.
+    pred_residual = ts_pred_dense.reshape(-1, 3)
+
+    # Absolute TS coordinates in the aligned/model coordinate frame.
+    midpoint = 0.5 * (data.pos_R + data.pos_P)
+
+    pred_ts_pos = midpoint + pred_residual
+    true_ts_pos = midpoint + data.y
+
+    src, dst = data.edge_index
+
+    pred_dist = torch.norm(
+        pred_ts_pos[dst] - pred_ts_pos[src],
+        dim=-1,
+    )
+
+    true_dist = torch.norm(
+        true_ts_pos[dst] - true_ts_pos[src],
+        dim=-1,
+    )
+
+    return torch.sqrt(torch.mean((pred_dist - true_dist) ** 2) + 1e-12)
+
 
 # ---------- masked loss ----------
-def masked_loss(ts_pred, mask, ener_pred, data, energy_ignored=True, lambda_clash=0.01, alpha_disp=1, alpha_energy=1 ):
+def masked_loss(ts_pred, mask, ener_pred, data, energy_ignored=True, lambda_clash=0.00, lambda_dist=0.0, alpha_disp=1, alpha_energy=1 ):
     if ts_pred is not None:  # geometry branch
-        mask_move_dense, _ = to_dense_batch(data.mask_move, data.batch, max_num_nodes=mask.size(1)) # movable atoms' mask
-        effective_mask = mask & mask_move_dense  # Consider only "real atoms" AND "movable atoms"
+        #mask_move_dense, _ = to_dense_batch(data.mask_move, data.batch, max_num_nodes=mask.size(1)) # movable atoms' mask
+        #effective_mask = mask & mask_move_dense  # Consider only "real atoms" AND "movable atoms"
+        effective_mask = mask
         tgt_dense, _ = to_dense_batch(data.y, data.batch, max_num_nodes=mask.size(1))
 
         delta_g = tgt_dense - ts_pred
@@ -570,7 +637,15 @@ def masked_loss(ts_pred, mask, ener_pred, data, energy_ignored=True, lambda_clas
             rmse_masked = rmse_masked + clash
             wrmse_masked = wrmse_masked + clash
 
-        return mae_masked, rmse_masked, wrmse_masked
+        if lambda_dist > 0:
+            # Auxiliary TS pair-distance loss over existing graph edges.
+            dist_rmse = ts_edge_distance_rmse(ts_pred, data)
+            # Optimization objective. Keep reported coordinate RMSE unmodified.
+            objective = rmse_masked + lambda_dist * dist_rmse
+        else:
+            objective = rmse_masked
+
+        return mae_masked, rmse_masked, wrmse_masked, objective
     
     # Energy term (for refining)
     elif (ener_pred is not None) and (not energy_ignored):
@@ -594,35 +669,65 @@ def train_epoch(model, loader, optimizer, device, energy_ignored=True):
     scaler = torch.cuda.amp.GradScaler(enabled=(device.type == 'cuda'))
     for n, data in enumerate(loader):
         data = data.to(device)
+        
         optimizer.zero_grad(set_to_none=True)
         with torch.cuda.amp.autocast(enabled=(device.type == 'cuda')):
             pred, mask, pred_ener = model(data)
-            loss_mae, loss_rmse, loss_wrmse = masked_loss(
-                pred, mask, pred_ener if not energy_ignored else None, data, energy_ignored=energy_ignored
-            )
-        scaler.scale(loss_rmse).backward()  # optimize RMSE 
+            
+            #loss_mae, loss_rmse, loss_wrmse = masked_loss(pred, mask, pred_ener if not energy_ignored else None, 
+             #                                             data, energy_ignored=energy_ignored)
+            loss_mae, loss_rmse, loss_wrmse, objective = masked_loss(pred, mask, 
+                                                                     pred_ener if not energy_ignored else None,
+                                                                     data,
+                                                                     energy_ignored=energy_ignored,
+                                                                     lambda_clash=0.0,
+                                                                     lambda_dist=0.0,
+                                                                     )
+        #scaler.scale(loss_rmse).backward()  # optimize RMSE 
+        scaler.scale(objective).backward()
+        scaler.unscale_(optimizer)
         nn.utils.clip_grad_norm_(model.parameters(), 5.0)
-        scaler.step(optimizer); scaler.update()
+        scaler.step(optimizer)
+        scaler.update()
+        
         total_mae += loss_mae.item()
         total_rmse += loss_rmse.item()
         total_wrmse += loss_wrmse.item()
     return total_mae/len(loader), total_rmse/len(loader), total_wrmse/len(loader)
 
+
 def validate(model, loader, device, energy_ignored=True):
     model.eval()
     total_mae, total_rmse, total_wrmse = 0., 0., 0.
+    total_mid_rmse = 0.
+
     with torch.no_grad():
         for data in loader:
             data = data.to(device)
+
             with torch.cuda.amp.autocast(enabled=(device.type == 'cuda')):
                 pred, mask, pred_ener = model(data)
-                loss_mae, loss_rmse, loss_wrmse = masked_loss(
-                    pred, mask, pred_ener if not energy_ignored else None, data, energy_ignored=energy_ignored
-                )
+                #loss_mae, loss_rmse, loss_wrmse = masked_loss( pred, mask, pred_ener if not energy_ignored else None,
+                #                                               data, energy_ignored=energy_ignored, lambda_clash=0.0,)
+                loss_mae, loss_rmse, loss_wrmse, objective = masked_loss(pred, mask,
+                                                                         pred_ener if not energy_ignored else None,
+                                                                         data,
+                                                                         energy_ignored=energy_ignored,
+                                                                         lambda_clash=0.0,
+                                                                         lambda_dist=0.0,
+                                                                         )
+                # Midpoint baseline:
+                # zero residual means predicted TS = (R + P) / 2.
+                zero_pred = torch.zeros_like(pred)
+                #_, midpoint_rmse, _ = masked_loss( zero_pred, mask, None, data, energy_ignored=True, lambda_clash=0.0, )
             total_mae += loss_mae.item()
             total_rmse += loss_rmse.item()
             total_wrmse += loss_wrmse.item()
-    return total_mae/len(loader), total_rmse/len(loader), total_wrmse/len(loader)
+            #total_mid_rmse += midpoint_rmse.item()
+
+    #print( f"Midpoint baseline RMSE on this loader: {total_mid_rmse / len(loader):.5f} Å" )
+    return ( total_mae / len(loader), total_rmse / len(loader), total_wrmse / len(loader), )
+
 
 # ---------- split ----------
 def split_data(input_data_list, test_size=0.2, val_size=0.2, seed=42):

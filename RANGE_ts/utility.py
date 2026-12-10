@@ -45,27 +45,17 @@ def structure_difference(at1, at2, pbc=True):
     return diff_mic , diff_length
 
 def structure_average( list_of_structures ):
-    ref_struct = list_of_structures[0].copy()
-    cell = ref_struct.get_cell()
+    ref = list_of_structures[0].copy()
+    ref_pos = ref.positions.copy()
+    unwrapped_positions = [ref_pos]
     
-    # Collect unwrapped positions
-    unwrapped_positions = [ref_struct.get_positions()]
-    prev_positions = unwrapped_positions[0]
-    
-    # Unwrap trajectory using minimum-image convention
-    for s in list_of_structures[1:]:
-        cur = s.get_positions()
-        dr_mic, _ = find_mic(cur - prev_positions, cell, pbc=True)  # Compute minimum‐image displacement to previous frame
-        unwrapped = prev_positions + dr_mic
-        unwrapped_positions.append(unwrapped)
-        prev_positions = unwrapped
-        
-    # Now average unwrapped positions safely
-    avg_positions = np.mean(unwrapped_positions, axis=0)
-    ref_struct.positions = avg_positions
-    
-    ref_struct.wrap()
-    return ref_struct
+    for atoms in list_of_structures[1:]:
+        delta, _ = find_mic( atoms.positions - ref_pos, ref.cell, pbc=ref.pbc,)
+        unwrapped_positions.append(ref_pos + delta)
+
+    ref.positions = np.mean(unwrapped_positions, axis=0)
+    ref.wrap()
+    return ref
 
 def alignment(mol, args_input):
     if args_input==0: # No change
@@ -119,11 +109,11 @@ def select_atoms(atoms, ener, name, num):
         while len(index)<num:
             ref = index[-1]  # index of ref point
             new = sorted_idx[n]  # index of the new point
-            if (ener[ref] - ener[new])/ener[ref] > 1e-4: # two different energy
+            if abs(ener[ref] - ener[new])/ener[ref] > 1e-4: # two different energy
                 index.append( new )
                 n+=1
             else: # similar energy, then check structure
-                disp = structure_difference( atoms[ref], atoms[new]) 
+                disp, _ = structure_difference( atoms[ref], atoms[new]) 
                 disp = np.linalg.norm(disp, axis=1)  # The displacement distance.
                 if np.amax(disp) > 0.5: # There are different
                     index.append( new )
@@ -190,7 +180,8 @@ def detect_frozen_atoms(R, P, tol=0.2):
         frozen_mask[0] = True
     return frozen_mask
 
-def unwrap_frame_with_frozen(atoms, frozen_mask, organics=None):
+def unwrap_frame_with_frozen(atoms_inp, frozen_mask, organics=None):
+    atoms = atoms_inp.copy()
     atoms.wrap()
     cell = atoms.get_cell()
     pbc = atoms.get_pbc()
@@ -279,13 +270,14 @@ def center_reaction(frames, frozen_mask, organics=None):
 
 def preprocess_trajectory(traj, organics=None):
     frozen_mask = detect_frozen_atoms(traj[0], traj[-1], tol=0.2)
-    frames = [ reconnect_organics(atoms, frozen_mask, organics) for atoms in traj ]
+
+    if organics is None:
+        frames = [atoms.copy() for atoms in traj]
+    else:
+        frames = [ reconnect_organics(atoms, frozen_mask, organics) for atoms in traj ]
     frames = center_reaction(frames, frozen_mask, organics=organics)
     frames = center_reaction(frames, frozen_mask)
-    traj = []
-    for atoms in frames:
-        atoms = unwrap_frame_with_frozen(atoms, frozen_mask)
-        traj.append( atoms.copy() )
-    return traj
+    return [ unwrap_frame_with_frozen(atoms, frozen_mask) for atoms in frames ]
+
 
 

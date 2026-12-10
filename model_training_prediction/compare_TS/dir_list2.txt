@@ -1,0 +1,8 @@
+/pscratch/sd/z/zdf/bes-cat/task-02-with-nothing/small-10-10-60-anatase_101_copy1
+/pscratch/sd/z/zdf/bes-cat/task-02-with-nothing/small-10-10-60-anatase_101_copy2
+/pscratch/sd/z/zdf/bes-cat/task-02-with-nothing/small-10-10-60-anatase_101_copy3
+/pscratch/sd/z/zdf/bes-cat/task-02-with-nothing/small-10-10-60-anatase_101_copy4
+/pscratch/sd/z/zdf/bes-cat/task-02-with-nothing/small-10-10-60-rutile_110_copy1
+/pscratch/sd/z/zdf/bes-cat/task-02-with-nothing/small-10-10-60-rutile_110_copy2
+/pscratch/sd/z/zdf/bes-cat/task-02-with-nothing/small-10-10-60-rutile_110_copy3
+/pscratch/sd/z/zdf/bes-cat/task-02-with-nothing/small-10-10-60-rutile_110_copy4

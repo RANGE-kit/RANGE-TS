@@ -32,12 +32,14 @@ class Structure_feature:
                  cutoff_active_atoms=5.0, 
                  cutoff_graph_neighbor=5.0,
                  natural_cutoff_scale=0,
+                 move_thr=0.3,
                  ):
         self.max_feature_dim = max_feature_dim # corresponds to max num of active atoms. 
         self.scalers = scalers
         self.cutoff_active_atoms = cutoff_active_atoms
         self.cutoff_graph_neighbor = cutoff_graph_neighbor
         self.natural_cutoff_scale = natural_cutoff_scale
+        self.move_thr = move_thr
 
     '''  ___________________________________________________________________________________
         |_____________ load a set of trajectories: R, TS, P or R, TS, TS guess, P __________|
@@ -130,7 +132,7 @@ class Structure_feature:
         react, prod = input_frames[0], input_frames[-1]
 
         disp_raw = prod.positions - react.positions
-        disp_mic, disp_length = find_mic(disp_raw, react.cell, pbc=True)
+        disp_mic, disp_length = find_mic(disp_raw, react.cell, pbc=react.pbc)
         # 1. Atoms that moved
         moved = disp_length > move_thr # mask of input frame
         moved_id = np.where(moved)[0] # atom id of moving atoms
@@ -172,13 +174,14 @@ class Structure_feature:
         ##restored_active[order_key] = active
         """
         # Reverse order to put significant atoms at begining?
-        if True:
+        if len(active_id)>2:
             active_id = active_id[::-1]
             d1 = disp_mic[active_id[0]] # largest disp
             d2 = disp_mic[active_id[1]] # second largest disp
-        else: 
-            d1 = disp_mic[active_id[-1]] # largest disp
-            d2 = disp_mic[active_id[-2]] # second largest disp
+            #d1 = disp_mic[active_id[-1]] # largest disp
+            #d2 = disp_mic[active_id[-2]] # second largest disp
+        else:
+            raise ValueError("No active atoms found; reduce move_thr or check atom mapping.")
 
         # Reorder moved_id and moved_ngb_id according to active_id order
         moved_id = [i for i in active_id if i in moved_id]
@@ -196,6 +199,7 @@ class Structure_feature:
         #    print( 'After: ',np.max(atoms.positions,axis=0) , np.min(atoms.positions,axis=0) , np.mean(atoms.positions,axis=0) )
         common_center = center_moved
 
+        """
         # 4. Get translation and rotation information
         # Canonical axes from top-two displacements
         ex = d1 / (np.linalg.norm(d1) + 1e-15)
@@ -217,9 +221,14 @@ class Structure_feature:
         Rwanted = np.stack([ex, ey, ez], axis=1)  # lab -> wanted
         R = Rwanted.T                             # wanted -> lab (inverse)
         t = -(common_center @ R.T)
+        """
+        # No canonical rotation for the equivariant model.
+        # Retain only translation to keep coordinates near the origin.
+        R = np.eye(3, dtype=float)
+        t = -np.asarray(common_center, dtype=float)
 
         # 5. Get the final representative trajectory
-        active_traj = [self.apply_R_and_t(f, R, t) for f in active_traj]
+        active_traj = [ self.apply_R_and_t(frame, R, t) for frame in active_traj ]
         #for atoms in active_traj:
         #    if np.max(atoms.positions) >10 or np.min(atoms.positions)<-10 :
         #        print( 'Final: ',np.max(atoms.positions,axis=0) , np.min(atoms.positions,axis=0) , np.mean(atoms.positions,axis=0) )
@@ -316,7 +325,56 @@ class Structure_feature:
                 out = os.path.join(rep_frames_save_path, f"{nn}.xyz" )
                 write(out, traj)
 
-    
+
+    def gaussian_rbf(self, distances, n_rbf=12):
+        """ distances: (E, 1), in Angstrom. returns:   (E, n_rbf) """
+        centers = torch.linspace( 0.0, self.cutoff_graph_neighbor, n_rbf, device=distances.device, dtype=distances.dtype )
+        spacing = self.cutoff_graph_neighbor / (n_rbf - 1)
+        gamma = 1.0 / (spacing ** 2)
+        return torch.exp( -gamma * (distances - centers.unsqueeze(0)) ** 2)
+        
+    def smooth_coordination(self, pdist, valid_pair_mask, cutoff=2.2, sigma=0.3):
+        """
+        pdist: (N, N) distance matrix
+        Returns a smooth coordination number for each atom: (N, 1)
+        """
+        weight = torch.sigmoid((cutoff - pdist) / sigma)
+        weight = weight * valid_pair_mask.float()
+        return weight.sum(dim=1, keepdim=True)
+        
+    def angular_moments(self, pos: torch.Tensor, valid_pair_mask: torch.Tensor, cutoff: float = 2.2, sigma: float = 0.3,) -> torch.Tensor:
+        """ Rotation-invariant local angular descriptors.    
+        Returns:(N, 2): weighted mean of P1(cos(theta)) and P2(cos(theta)) over neighbor pairs around each central atom."""
+        N = pos.size(0)
+
+        # vec[i, j] points from central atom i to neighbor j.
+        vec = pos.unsqueeze(0) - pos.unsqueeze(1)  # (N, N, 3)
+        dist = torch.norm(vec, dim=-1)              # (N, N)
+        # Smooth neighbor weights; self/padded pairs are zeroed.
+        weight = torch.sigmoid((cutoff - dist) / sigma)
+        weight = weight * valid_pair_mask.float()
+        unit_vec = vec / (dist.unsqueeze(-1) + 1e-9)
+
+        # cos_theta[i, j, k] = cos(angle j-i-k).
+        cos_theta = torch.einsum("ijd,ikd->ijk", unit_vec, unit_vec)
+        cos_theta = torch.clamp(cos_theta, -1.0, 1.0)
+        # Pair weight for the two neighbors j and k around central i.
+        triplet_weight = weight.unsqueeze(2) * weight.unsqueeze(1)
+        # Exclude j == k; self-neighbors are already excluded by weight.
+        j_ne_k = ~torch.eye(N, dtype=torch.bool, device=pos.device)
+        triplet_weight = triplet_weight * j_ne_k.unsqueeze(0).float()
+
+        # Each has shape (N,).
+        denom = triplet_weight.sum(dim=(1, 2)).clamp(min=1e-8)
+        p1 = cos_theta
+        p2 = 0.5 * (3.0 * cos_theta**2 - 1.0)
+        ang_p1 = (triplet_weight * p1).sum(dim=(1, 2)) / denom
+        ang_p2 = (triplet_weight * p2).sum(dim=(1, 2)) / denom
+
+        # Final shape: (N, 2), compatible with node features.
+        return torch.stack([ang_p1, ang_p2], dim=-1)
+
+
     '''  ____________________________________________________________________________________________
         | Preprocessing data is done up to here. Below are customized structure -> feature conversion|
         |_____________________ generate GNN graph represetations ____________________________________|
@@ -342,37 +400,25 @@ class Structure_feature:
         return pos, atomic_nums, mask
 
     # 1.1 atom to graph
-    def atoms_to_graph(
-        self,
-        reac: Atoms,
-        prod: Atoms,
-        ts: Optional[Atoms] = None,
-        ts_guess: Optional[Atoms] = None,
-        ener_reac: Optional[float] = None,
-        ener_prod: Optional[float] = None,
-        ener_ts: Optional[float] = None,
-        ener_ts_guess: Optional[float] = None,
-    ) -> Data:
-        
+    def atoms_to_graph( self, reac, prod, ts = None, ts_guess = None, 
+                       ener_reac = None, ener_prod = None, ener_ts = None, ener_ts_guess = None,):
         # Some parameters
-        r_cut=2.2
-        cn_cut=2.2
+        cn_cut=3.5
         cn_sigma=0.3
         
         # --- Atoms (active) to tensors ----
         pos1, Z_np, mask_np = self.pad_or_truncate(reac)
         pos2, _, _ = self.pad_or_truncate(prod)
 
-        mask = torch.tensor(mask_np, dtype=torch.bool)
-        pos1_t = torch.tensor(pos1, dtype=torch.float32)
-        pos2_t = torch.tensor(pos2, dtype=torch.float32)
-
         mask = torch.tensor(mask_np, dtype=torch.bool)  # real atom mask
         pos1_t = torch.tensor(pos1, dtype=torch.float32)
         pos2_t = torch.tensor(pos2, dtype=torch.float32)
 
-        Z = torch.tensor(Z_np[:, None], dtype=torch.float32) / 5.0
-        center = (pos1_t + pos2_t) * 0.5
+        #Z = torch.tensor(Z_np[:, None], dtype=torch.float32) / 5.0
+        # Atomic number: 0 is reserved for padded atoms.
+        Z = torch.tensor(Z_np, dtype=torch.long)
+
+        center = (pos1_t + pos2_t) * 0.5 # interpolated mid point
         
         # ---- node features ----        
         disp = (pos2_t - pos1_t) # Displacement vector for each atom (N,3)
@@ -390,27 +436,54 @@ class Structure_feature:
         N = valid_atom_mask.size(0)
         non_self_mask = ~torch.eye(N, dtype=torch.bool)
         valid_pair_mask = valid_atom_mask & non_self_mask
+        
+        cn_R = self.smooth_coordination( pdist1, valid_pair_mask, cutoff=cn_cut, sigma=cn_sigma,)
+        cn_P = self.smooth_coordination( pdist2, valid_pair_mask, cutoff=cn_cut, sigma=cn_sigma,)
+        cn_delta = cn_P - cn_R
+        # Keep feature magnitude near order unity.
+        cn_scale = 12.0
+        cn_R = cn_R / cn_scale
+        cn_P = cn_P / cn_scale
+        cn_delta = cn_delta / cn_scale
+        
+        # Angle term
+        ang_R = self.angular_moments( pos1_t, valid_pair_mask, cutoff=cn_cut, sigma=cn_sigma,)
+        ang_P = self.angular_moments( pos2_t, valid_pair_mask, cutoff=cn_cut, sigma=cn_sigma,)
+        ang_delta = ang_P - ang_R
 
-        # ---- edges features: fully connected ≤ cutoff ----
-        edge_mask1 = pdist1 <= self.cutoff_graph_neighbor
-        edge_mask2 = pdist2 <= self.cutoff_graph_neighbor
-        edge_mask = (edge_mask1 | edge_mask2) & valid_pair_mask # either bonded in R or P, AND a real atom-pair
 
-        edge_index = dense_to_sparse(edge_mask)[0]  # (2,E)
-
-        dR = pdist1[edge_mask].unsqueeze(-1)  # (E,1)
+        # ---- edges features ----
+        # Union spatial graph: an edge exists if the pair is close in R or P.
+        edge_in_R_full = pdist1 <= self.cutoff_graph_neighbor
+        edge_in_P_full = pdist2 <= self.cutoff_graph_neighbor
+        edge_mask = ( (edge_in_R_full | edge_in_P_full) & valid_pair_mask )
+        
+        edge_index = dense_to_sparse(edge_mask)[0] # (2,E)
+        row, col = edge_index[0], edge_index[1]
+        
+        # Endpoint distance features.
+        dR = pdist1[edge_mask].unsqueeze(-1)
         dP = pdist2[edge_mask].unsqueeze(-1)
+        
+        dR_scaled = dR / self.cutoff_graph_neighbor
+        dP_scaled = dP / self.cutoff_graph_neighbor
         dDelta = (dP - dR) / self.cutoff_graph_neighbor
-        dMean  = (dP + dR) / self.cutoff_graph_neighbor
+
+        # RBF features
+        rbf_R = self.gaussian_rbf(dR, n_rbf=12)  # (E, 12)
+        rbf_P = self.gaussian_rbf(dP, n_rbf=12)  # (E, 12)
+        
+        # Explicit state of the union-radius edge at each endpoint.
+        edge_in_R = edge_in_R_full[edge_mask].float().unsqueeze(-1)
+        edge_in_P = edge_in_P_full[edge_mask].float().unsqueeze(-1)
+        
 
         # ---------- bond forming / breaking by edge change label----------
-        change = torch.zeros(edge_mask.shape, dtype=torch.float32) # No change in bond
-        change[edge_mask1 & ~edge_mask2] = -0.5  # bond --> no bond
-        change[edge_mask2 & ~edge_mask1] =  0.5  # no bond --> bond
-        change = change[edge_mask].unsqueeze(-1)
+        #change = torch.zeros(edge_mask.shape, dtype=torch.float32) # No change in bond
+        #change[edge_mask1 & ~edge_mask2] = -0.5  # bond --> no bond
+        #change[edge_mask2 & ~edge_mask1] =  0.5  # no bond --> bond
+        #change = change[edge_mask].unsqueeze(-1)
         #assert torch.all((edge_attr4 == -1) | (edge_attr4 == 0) | (edge_attr4 == 1))
-
-        row, col = edge_index[0], edge_index[1]
         
         u1 = pos1_t[row] - pos1_t[col]
         u2 = pos2_t[row] - pos2_t[col]
@@ -442,23 +515,45 @@ class Structure_feature:
         abs_dD = torch.abs(dDelta.squeeze(-1))
         local_score.index_add_(0, row, abs_dD)
         local_score.index_add_(0, col, abs_dD)
-        local_score = local_score / (local_score.mean() + 1e-6)
+        
+        real_mean = local_score[mask].mean().clamp(min=1e-6)
+        local_score = local_score / real_mean
+        local_score = local_score * mask.float()
         local_score = local_score.unsqueeze(-1)
 
         # ------- Final features:  Node x= a shape of (Feature_size, X), Edge=(E,?)
         #x = torch.cat([ Z, center, center-pos1_tensor ], dim=1)    
-        x = torch.cat([Z, center, disp, disp_len, local_score], dim=1)
+        #x = torch.cat([Z, center, disp, disp_len, local_score], dim=1)
+        # Continuous node features only
+        # center (3) + RP displacement (3) + displacement length (1) + local score (1)
+        #x = torch.cat([center, disp, disp_len, local_score, cn_R, cn_P, cn_delta, ang_R, ang_P, ang_delta ], dim=1)
+        x = torch.cat([disp_len, local_score, cn_R, cn_P, cn_delta, ang_R, ang_P, ang_delta ], dim=1)
         x = x * mask.unsqueeze(-1) # Explicitly set zero for dummy rows
-        
+
         #edge_attr = edge_attr3
-        edge_attr = torch.cat([dDelta, dMean, change, du, cos_align, dcos_i, dcos_j], dim=1)  # (E,?)
+        #edge_attr = torch.cat([dDelta, dMean, change, du, cos_align, dcos_i, dcos_j], dim=1)  # (E,?)
+        edge_attr = torch.cat([ dR_scaled,   # 1: R distance
+                                dP_scaled,   # 1: P distance
+                                dDelta,      # 1: distance change
+                                edge_in_R,   # 1: within cutoff in R
+                                edge_in_P,   # 1: within cutoff in P
+                                rbf_R,
+                                rbf_P,
+                                #du,          # 3: unit-vector change
+                                cos_align,   # 1
+                                dcos_i,      # 1
+                                dcos_j,      # 1
+                                ], dim=1)
+
+
         #print( ' ==> ', disp_length.cpu().numpy().flatten() , '\n', disp_length[mask].cpu().numpy().flatten() )
                 
         # TS targets
         if ts is not None:
             pos3, _, _ = self.pad_or_truncate(ts)
             pos3_t = torch.tensor(pos3, dtype=torch.float32)
-            target_t = pos3_t - pos1_t
+            #target_t = pos3_t - pos1_t
+            target_t = pos3_t - center
         else:
             target_t = None
 
@@ -498,7 +593,10 @@ class Structure_feature:
 
         # ---- The final feature data ----        
         data = Data(
+            z=Z,
             x=x.float(),
+            pos_R=pos1_t,
+            pos_P=pos2_t,
             edge_index=edge_index,
             edge_attr=edge_attr.float(),
             y=target_t,
@@ -507,7 +605,7 @@ class Structure_feature:
             batch=batch,
             x_ener=x_ener,
             y_ener=y_ener,
-            x_guess=x_guess,
+            x_guess=None, #x_guess,
             #y_guess = target_tensor_guess,
         )
         return data
@@ -548,7 +646,7 @@ class Structure_feature:
         ener_ts_guess: Optional[float] = None,
     ):
         traj = [reac, ts_guess, prod] if ts_guess is not None else [reac, prod]
-        active, center, R, t, active_traj, moved = self.compute_active_frames(traj, move_thr=0.3)
+        active, center, R, t, active_traj, moved = self.compute_active_frames(traj, move_thr=self.move_thr)
 
         g_R, g_P = active_traj[0], active_traj[-1]
         g_TS_guess = active_traj[1] if len(active_traj) == 3 else None
